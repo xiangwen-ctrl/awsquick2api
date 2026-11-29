@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sync/semaphore"
 
@@ -530,9 +531,12 @@ func (h *Handler) runChatTurn(
 		}
 	}
 	sk := scopedKeyFromRequest(r)
-	if sk != nil && len(sk.AllowedModels) > 0 {
-		cands := modelCandidates(cat, reqModel, slot, spec, suffixEffort, known)
-		if !known || !apikeys.ModelAllowed(sk, cands) {
+	var candidates []string
+	if sk != nil {
+		if known {
+			candidates = modelCandidates(cat, reqModel, slot, spec, suffixEffort, known)
+		}
+		if !apikeys.ModelAllowed(sk, candidates) {
 			return nil, &upstream.UpstreamError{
 				Kind:       upstream.ErrKindInvalid,
 				StatusCode: http.StatusForbidden,
@@ -559,6 +563,32 @@ func (h *Handler) runChatTurn(
 	req.ThreadSession, _ = r.Context().Value(threadSessionContextKey{}).(string)
 	if req.ConversationID == "" {
 		req.ConversationID = upstream.ConversationIDFromHeaders(r.Header)
+	}
+
+	var (
+		countRequest bool
+		knownTokens  int64
+	)
+	if sk != nil {
+		if ctx.Err() != nil {
+			return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}
+		}
+		reservation, denied := h.cfg.APIKeys.Reserve(sk, candidates, func() int64 {
+			return estimateScopedTurnTokens(req, spec.MaxOutputTokens)
+		})
+		if denied.DeniedStatus != 0 {
+			message := denied.DeniedMessage
+			if denied.DeniedCode == "model_not_allowed" {
+				message = fmt.Sprintf("model %q is not allowed for this API key", reqModel)
+			}
+			return nil, &upstream.UpstreamError{
+				StatusCode: denied.DeniedStatus, Code: denied.DeniedCode, Message: message,
+			}
+		}
+		defer func() { reservation.Finish(countRequest, knownTokens) }()
+		req.ObserveUsage = func(usage upstream.Usage) {
+			reservation.Observe(int64(usage.TotalTokens))
+		}
 	}
 
 	reqID := reqlog.NewRequestID()
@@ -591,16 +621,6 @@ func (h *Handler) runChatTurn(
 			ttfb = out.FirstEventAt.Sub(start)
 		}
 		h.health.Record(status, ttfb)
-		if status == http.StatusOK && sk != nil && h.cfg.APIKeys != nil {
-			toks := 0
-			if out != nil {
-				toks = out.Result.Usage.TotalTokens
-				if toks == 0 {
-					toks = out.Result.Usage.PromptTokens + out.Result.Usage.CompletionTokens
-				}
-			}
-			h.cfg.APIKeys.RecordUsage(sk.ID, toks)
-		}
 		if h.cfg.ReqLog == nil {
 			return
 		}
@@ -762,11 +782,17 @@ func (h *Handler) runChatTurn(
 					if req.Stream {
 						commitStreamLocked()
 						if onEvent != nil {
+							// Header wait, protocol opening frames and keepalives
+							// alone never make a failed turn billable.
+							countRequest = countRequest || ev.Text != ""
 							onEvent(ev)
 						}
 					}
 				})
 
+				// Chat preserves numeric usage from the selected attempt even
+				// when the upstream turn ends in a cancellation or error.
+				knownTokens = int64(res.Usage.TotalTokens)
 				streamMu.Lock()
 				turnDone = true
 				timerFired := false
@@ -799,6 +825,7 @@ func (h *Handler) runChatTurn(
 				}
 
 				if cerr == nil {
+					countRequest = true
 					lease.MarkSuccess(res.Usage.TotalTokens)
 					if h.cfg.Session != nil && sessKey != "" {
 						h.cfg.Session.Bind(sessKey, acct.UID, req.ConversationID)
@@ -898,6 +925,41 @@ func (h *Handler) runChatTurn(
 	}
 	recordResult(lastAcct, lastErr.StatusCode, lastErr.Code, nil)
 	return nil, lastErr
+}
+
+// estimateScopedTurnTokens budgets concurrent work before Amazon Quick reports
+// actual usage. The output hint is not enforced by the upstream.
+func estimateScopedTurnTokens(req upstream.ChatRequest, catalogOutputLimit int) int64 {
+	var runes, images int64
+	countJSON := func(value any) {
+		if value != nil {
+			if raw, err := json.Marshal(value); err == nil {
+				runes += int64(utf8.RuneCount(raw))
+			}
+		}
+	}
+	for _, msg := range req.Messages {
+		textRunes, imageCount := estimateAnthropicValue(msg)
+		runes += int64(textRunes)
+		images += int64(imageCount)
+		countJSON(msg["tool_calls"])
+		countJSON(msg["function_call"])
+	}
+	countJSON(req.Tools)
+	countJSON(req.Functions)
+	countJSON(req.ToolChoice)
+	countJSON(req.ResponseFormat)
+
+	const defaultOutputBudget = 1024
+	output := req.MaxOutputTokens
+	if output <= 0 {
+		output = defaultOutputBudget
+	}
+	if catalogOutputLimit > 0 {
+		output = min(output, catalogOutputLimit)
+	}
+	input := max(1, (runes+2)/3+images*imageTokenEstimate)
+	return input + int64(output)
 }
 
 func (h *Handler) setGatewayResponseHeaders(w http.ResponseWriter, reqID string, acct *auth.Account, actualModel string, threadReused bool) {

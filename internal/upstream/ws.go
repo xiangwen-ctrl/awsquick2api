@@ -312,7 +312,8 @@ func (c *Client) executeWSTurn(
 	cfg config.UpstreamConfig,
 	input turnInput,
 	onEvent func(ChatEvent),
-) (ChatResult, error) {
+	observeUsage func(Usage),
+) (result ChatResult, err error) {
 	wsURL, headers, err := dialTarget(sess)
 	if err != nil {
 		return ChatResult{}, err
@@ -575,6 +576,12 @@ func (c *Client) executeWSTurn(
 		hasComplete        bool
 		invalidOutputUsage bool
 	)
+	// Preserve metering on errors without returning unvalidated model content.
+	defer func() {
+		if err != nil {
+			result.Usage = usage
+		}
+	}()
 	if idleDur <= 0 {
 		idleDur = 2 * time.Minute
 	}
@@ -691,32 +698,30 @@ func (c *Client) executeWSTurn(
 			return false, nil
 
 		case "turn_usage":
-			inTok := int(asFloat(p["input_tokens"]))
-			cacheRead := int(asFloat(p["cache_read_tokens"]))
-			cacheWrite := int(asFloat(p["cache_write_tokens"]))
+			inTok, _ := reportedTokenCount(p["input_tokens"])
+			cacheRead, _ := reportedTokenCount(p["cache_read_tokens"])
+			cacheWrite, _ := reportedTokenCount(p["cache_write_tokens"])
 			if inTok > 0 || cacheRead > 0 || cacheWrite > 0 {
-				usage.PromptTokens = inTok + cacheRead + cacheWrite
+				usage.PromptTokens = int(min(int64(math.MaxInt), int64(inTok)+int64(cacheRead)+int64(cacheWrite)))
 				usage.CacheReadTokens = cacheRead
 				usage.CacheWriteTokens = cacheWrite
 			}
 			if raw, reported := p["output_tokens"]; reported {
-				n, ok := raw.(float64)
-				if encoded, isString := raw.(string); isString {
-					var err error
-					n, err = strconv.ParseFloat(strings.TrimSpace(encoded), 64)
-					ok = err == nil
-				}
-				if ok && n >= 0 && n <= float64(math.MaxInt32-usage.CompletionTokens) && n == math.Trunc(n) {
-					usage.CompletionTokens += int(n)
+				n, ok := reportedTokenCount(raw)
+				if ok && n <= math.MaxInt32-usage.CompletionTokens {
+					usage.CompletionTokens += n
 					usage.OutputTokensKnown = !invalidOutputUsage
 				} else {
 					invalidOutputUsage = true
 					usage.OutputTokensKnown = false
 				}
 			}
-			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			usage.TotalTokens = usage.PromptTokens + min(usage.CompletionTokens, math.MaxInt-usage.PromptTokens)
 			if rm, ok := p["resolved_model_id"].(string); ok && strings.TrimSpace(rm) != "" {
 				usage.ResolvedModel = strings.TrimSpace(rm)
+			}
+			if observeUsage != nil {
+				observeUsage(usage)
 			}
 			return false, nil
 
@@ -888,6 +893,19 @@ func (c *Client) executeWSTurn(
 		Usage:     usage,
 		ThreadID:  input.ThreadID,
 	}, nil
+}
+
+func reportedTokenCount(raw any) (int, bool) {
+	n, ok := raw.(float64)
+	if encoded, isString := raw.(string); isString {
+		var err error
+		n, err = strconv.ParseFloat(strings.TrimSpace(encoded), 64)
+		ok = err == nil
+	}
+	if !ok || !(n >= 0 && n <= math.MaxInt32) || n != math.Trunc(n) {
+		return 0, false
+	}
+	return int(n), true
 }
 
 func extractDeltaText(payload any) string {

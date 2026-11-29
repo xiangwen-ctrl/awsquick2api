@@ -38,6 +38,7 @@ type ChatRequest struct {
 	ConversationID    string
 	ThreadSession     string // gateway-authenticated binding for the explicit conversation
 	MaxOutputTokens   int
+	ObserveUsage      func(Usage) // optional synchronous observer of cumulative usage for each upstream attempt
 	Stream            bool
 	StrictPrivacyDLP  *bool
 	imagesValidated   bool

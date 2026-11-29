@@ -232,7 +232,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 			}
 		}
 
-		res, werr := c.executeWSTurn(ctx, acct, sess, cfg, composed.Input, emitWrapped)
+		res, werr := c.executeWSTurn(ctx, acct, sess, cfg, composed.Input, emitWrapped, req.ObserveUsage)
 		if werr != nil && !retriedBudget {
 			var ue *UpstreamError
 			if errors.As(werr, &ue) && ue.Kind == ErrKindTooLarge && cfg.MaxFrameBytes > 0 && !emittedAny {
@@ -240,7 +240,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 				if smallerLimit >= 4096 {
 					if comp2, c2err := c.composeTurn(ctx, acct, sess, cfg, pt, thread, threadID, smallerLimit); c2err == nil {
 						initStreamGuards()
-						res, werr = c.executeWSTurn(ctx, acct, sess, cfg, comp2.Input, emitWrapped)
+						res, werr = c.executeWSTurn(ctx, acct, sess, cfg, comp2.Input, emitWrapped, req.ObserveUsage)
 						if werr == nil {
 							composed = comp2
 						}
@@ -252,7 +252,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 			if thread != nil {
 				c.Threads.Drop(thread.ID)
 			}
-			return ChatResult{}, werr
+			return res, werr
 		}
 
 		if req.MaxOutputTokens > 0 && res.Usage.OutputTokensKnown && res.Usage.CompletionTokens > req.MaxOutputTokens {
@@ -291,7 +291,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 				if thread != nil {
 					c.Threads.Drop(thread.ID)
 				}
-				return ChatResult{}, validationErr
+				return ChatResult{Usage: res.Usage}, validationErr
 			}
 			finalText = cleaned
 		}
@@ -345,7 +345,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 				}
 			}
 		}
-		return ChatResult{}, err
+		return res, err
 	}
 	return res, nil
 }
@@ -371,6 +371,6 @@ func (c *Client) TestAccount(ctx context.Context, acct *auth.Account) (ChatResul
 		WebSearch:      false,
 	}
 	start := time.Now()
-	res, err := c.executeWSTurn(tctx, acct, sess, cfg, input, nil)
+	res, err := c.executeWSTurn(tctx, acct, sess, cfg, input, nil, nil)
 	return res, time.Since(start), err
 }

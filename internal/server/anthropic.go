@@ -77,7 +77,7 @@ func estimateAnthropicValue(v any) (runes int, images int) {
 		}
 		return runes, images
 	case map[string]any:
-		if typ, _ := x["type"].(string); typ == "image" || typ == "image_url" {
+		if typ, _ := x["type"].(string); typ == "image" || typ == "image_url" || typ == "input_image" {
 			return 0, 1
 		}
 		for k, val := range x {

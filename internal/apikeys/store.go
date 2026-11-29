@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -23,9 +24,11 @@ import (
 )
 
 const (
-	maxKeys          = 256
-	maxKeyNameRunes  = 64
-	usageFlushWindow = 5 * time.Second
+	maxKeys           = 256
+	maxKeyNameRunes   = 64
+	usageFlushWindow  = 5 * time.Second
+	dailyQuotaMessage = "API key daily request limit exceeded"
+	tokenQuotaMessage = "API key total token limit exceeded"
 )
 
 var (
@@ -70,6 +73,8 @@ type KeyView struct {
 	CreatedAt        int64    `json:"created_at"`
 	LastUsedAt       int64    `json:"last_used_at,omitempty"`
 	Expired          bool     `json:"expired,omitempty"`
+
+	record *KeyRecord // set only on an authenticated view
 }
 
 // CreateInput configures a newly created scoped API key.
@@ -100,6 +105,21 @@ type AuthResult struct {
 	DeniedMessage string
 }
 
+// Reservation tracks the in-flight quota for one logical inference request.
+// A Reservation must be used by pointer and must not be copied.
+type Reservation struct {
+	store  *Store
+	record *KeyRecord
+	tokens int64 // protected by store.mu; zero denotes an unbudgeted request
+	done   bool  // protected by store.mu
+}
+
+type pendingQuota struct {
+	requests   int64
+	tokens     int64
+	unbudgeted int64
+}
+
 type storeFile struct {
 	Version int         `json:"version"`
 	Keys    []KeyRecord `json:"keys"`
@@ -114,6 +134,7 @@ type Store struct {
 	mu         sync.Mutex
 	flushMu    sync.Mutex
 	byID       map[string]*KeyRecord
+	pending    map[*KeyRecord]pendingQuota
 	dirtyGen   uint64
 	flushedGen uint64
 	lastFlush  time.Time
@@ -327,9 +348,9 @@ func (s *Store) List() []KeyView {
 	if s == nil {
 		return []KeyView{}
 	}
-	now := s.clock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.clock()
 	recs := s.snapshotRecordsLocked(nil, "")
 	views := make([]KeyView, 0, len(recs))
 	for i := range recs {
@@ -489,6 +510,7 @@ func (s *Store) Delete(id string) error {
 	}
 
 	s.mu.Lock()
+	delete(s.pending, s.byID[id])
 	delete(s.byID, id)
 	s.markPersistedLocked(baseGen, now)
 	s.mu.Unlock()
@@ -503,11 +525,11 @@ func (s *Store) Authenticate(presented string) AuthResult {
 		return AuthResult{}
 	}
 	wantHash := []byte(hashKey(presented))
-	now := s.clock()
-	today := now.UTC().Format("2006-01-02")
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.clock()
+	today := now.UTC().Format(time.DateOnly)
 	var matched *KeyRecord
 	for _, rec := range s.byID {
 		if len(rec.Hash) == len(wantHash) && subtle.ConstantTimeCompare([]byte(rec.Hash), wantHash) == 1 {
@@ -546,7 +568,7 @@ func (s *Store) Authenticate(presented string) AuthResult {
 			Key:           &view,
 			DeniedStatus:  429,
 			DeniedCode:    "rate_limit_error",
-			DeniedMessage: "API key daily request limit exceeded",
+			DeniedMessage: dailyQuotaMessage,
 		}
 	}
 	if matched.MaxTotalTokens > 0 && matched.TotalTokens >= matched.MaxTotalTokens {
@@ -555,45 +577,194 @@ func (s *Store) Authenticate(presented string) AuthResult {
 			Key:           &view,
 			DeniedStatus:  429,
 			DeniedCode:    "rate_limit_error",
-			DeniedMessage: "API key total token limit exceeded",
+			DeniedMessage: tokenQuotaMessage,
 		}
 	}
+	view.record = matched
 	return AuthResult{Matched: true, Key: &view}
 }
 
-// RecordUsage updates metadata-only request/token counters for a scoped key.
+// Reserve atomically admits one inference request for a previously authenticated
+// key. A token estimate is requested outside the lock only for token-limited
+// keys. A successful reservation must be finished once the inference exits.
+func (s *Store) Reserve(key *KeyView, candidates []string, estimate func() int64) (*Reservation, AuthResult) {
+	var estimated int64
+	for {
+		s.mu.Lock()
+		now := s.clock()
+		rec := s.byID[key.ID]
+		pending := s.pending[rec]
+		denied := s.admissionDeniedLocked(key, rec, candidates, pending, now)
+		if denied.DeniedStatus != 0 {
+			s.mu.Unlock()
+			return nil, denied
+		}
+
+		var tokens int64
+		if rec.MaxTotalTokens > 0 {
+			if estimated == 0 {
+				s.mu.Unlock()
+				estimated = max(1, estimate())
+				continue // Recheck policy and balances after estimating.
+			}
+			remaining := rec.MaxTotalTokens - max(rec.TotalTokens, 0) - pending.tokens
+			tokens = estimated
+			if tokens > remaining {
+				if pending.requests != 0 {
+					s.mu.Unlock()
+					return nil, quotaDenied(429, "rate_limit_error", tokenQuotaMessage)
+				}
+				// A final request can use a small remaining balance exclusively.
+				tokens = remaining
+			}
+		}
+
+		pending.requests++
+		pending.tokens += tokens
+		if tokens == 0 {
+			pending.unbudgeted++
+		}
+		if s.pending == nil {
+			s.pending = make(map[*KeyRecord]pendingQuota)
+		}
+		s.pending[rec] = pending
+		r := &Reservation{store: s, record: rec, tokens: tokens}
+		s.mu.Unlock()
+		return r, AuthResult{}
+	}
+}
+
+func quotaDenied(status int, code, message string) AuthResult {
+	return AuthResult{Matched: true, DeniedStatus: status, DeniedCode: code, DeniedMessage: message}
+}
+
+func (s *Store) admissionDeniedLocked(key *KeyView, rec *KeyRecord, candidates []string, pending pendingQuota, now time.Time) AuthResult {
+	switch {
+	case rec == nil || rec != key.record:
+		return quotaDenied(401, "authentication_error", "Invalid or missing API key")
+	case !rec.Enabled:
+		return quotaDenied(401, "authentication_error", "API key is disabled")
+	case rec.ExpiresAt > 0 && now.UnixMilli() >= rec.ExpiresAt:
+		return quotaDenied(401, "authentication_error", "API key has expired")
+	}
+	if !ModelAllowed(&KeyView{AllowedModels: rec.AllowedModels}, candidates) {
+		return quotaDenied(403, "model_not_allowed", "model is not allowed for this API key")
+	}
+	// Usage belongs to the UTC completion day. Requests still in flight at
+	// midnight can settle today, so they must still hold a slot today.
+	var daily int64
+	if rec.DailyDate == now.UTC().Format(time.DateOnly) {
+		daily = max(rec.DailyRequests, 0)
+	}
+	if rec.MaxDailyRequests > 0 && pending.requests >= rec.MaxDailyRequests-daily {
+		return quotaDenied(429, "rate_limit_error", dailyQuotaMessage)
+	}
+	if rec.MaxTotalTokens > 0 && (pending.unbudgeted != 0 ||
+		pending.tokens >= rec.MaxTotalTokens-max(rec.TotalTokens, 0)) {
+		return quotaDenied(429, "rate_limit_error", tokenQuotaMessage)
+	}
+	return AuthResult{}
+}
+
+// Observe raises the pending budget when an upstream Usage snapshot exceeds the
+// estimate. It leaves durable totals to Finish.
+func (r *Reservation) Observe(tokens int64) {
+	s := r.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending, ok := s.pending[r.record]
+	if !ok || r.done || r.tokens == 0 || tokens <= r.tokens {
+		return
+	}
+	otherTokens := pending.tokens - r.tokens
+	if tokens > math.MaxInt64-otherTokens {
+		// This amount cannot be tracked in the aggregate. Block admissions for
+		// this key until the reservation finishes.
+		pending.tokens = otherTokens
+		pending.unbudgeted++
+		r.tokens = 0
+	} else {
+		pending.tokens = otherTokens + tokens
+		r.tokens = tokens
+	}
+	s.pending[r.record] = pending
+}
+
+// Finish releases the reservation and charges known usage at most once.
+// countRequest and tokens are independent because a failed request can have
+// reported usage without producing any downstream model content.
+func (r *Reservation) Finish(countRequest bool, tokens int64) {
+	s := r.store
+	s.mu.Lock()
+	if r.done {
+		s.mu.Unlock()
+		return
+	}
+	r.done = true
+	rec := r.record
+	if s.byID[rec.ID] != rec {
+		s.mu.Unlock()
+		return
+	}
+	pending := s.pending[rec]
+	pending.requests--
+	pending.tokens -= r.tokens
+	if r.tokens == 0 {
+		pending.unbudgeted--
+	}
+	if pending.requests == 0 {
+		delete(s.pending, rec)
+	} else {
+		s.pending[rec] = pending
+	}
+	shouldFlush := s.recordUsageLocked(rec, countRequest, max(tokens, 0))
+	s.mu.Unlock()
+	if shouldFlush {
+		_ = s.Flush()
+	}
+}
+
+// RecordUsage records a completed use directly. Live inference uses Reserve and Finish.
 func (s *Store) RecordUsage(id string, tokens int) {
 	if s == nil || id == "" {
 		return
 	}
-	if tokens < 0 {
-		tokens = 0
+	s.mu.Lock()
+	rec := s.byID[id]
+	shouldFlush := rec != nil && s.recordUsageLocked(rec, true, int64(max(tokens, 0)))
+	s.mu.Unlock()
+	if shouldFlush {
+		_ = s.Flush()
+	}
+}
+
+func (s *Store) recordUsageLocked(rec *KeyRecord, countRequest bool, tokens int64) bool {
+	if !countRequest && tokens == 0 {
+		return false
 	}
 	now := s.clock()
-	today := now.UTC().Format("2006-01-02")
-
-	shouldFlush := false
-	s.mu.Lock()
-	if rec, ok := s.byID[id]; ok {
+	if countRequest {
+		today := now.UTC().Format(time.DateOnly)
 		if rec.DailyDate != today {
 			rec.DailyDate = today
 			rec.DailyRequests = 0
 		}
-		rec.TotalRequests++
-		rec.DailyRequests++
-		rec.TotalTokens += int64(tokens)
-		rec.LastUsedAt = now.UnixMilli()
-		s.dirtyGen++
-		if s.hasPath() && (s.lastFlush.IsZero() || now.Sub(s.lastFlush) >= usageFlushWindow) {
-			shouldFlush = true
-			s.lastFlush = now
-		}
+		rec.TotalRequests = addUsage(rec.TotalRequests, 1)
+		rec.DailyRequests = addUsage(rec.DailyRequests, 1)
 	}
-	s.mu.Unlock()
+	rec.TotalTokens = addUsage(rec.TotalTokens, tokens)
+	rec.LastUsedAt = now.UnixMilli()
+	s.dirtyGen++
+	if s.hasPath() && (s.lastFlush.IsZero() || now.Sub(s.lastFlush) >= usageFlushWindow) {
+		s.lastFlush = now
+		return true
+	}
+	return false
+}
 
-	if shouldFlush {
-		_ = s.Flush()
-	}
+func addUsage(current, delta int64) int64 {
+	current = max(current, 0)
+	return current + min(delta, math.MaxInt64-current)
 }
 
 // Flush persists any buffered usage counter updates to disk.
