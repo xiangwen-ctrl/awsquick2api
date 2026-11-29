@@ -16,7 +16,7 @@ RUN go mod download
 COPY . .
 RUN go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/awsquick2api ./cmd/awsquick2api
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -g 10001 -S app \
