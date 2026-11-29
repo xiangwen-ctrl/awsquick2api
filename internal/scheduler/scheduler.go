@@ -56,6 +56,10 @@ type Scheduler struct {
 	failures map[string]int
 	// unknownExpAt records the last successful proactive refresh for accounts that still have ExpiresAt <= 0.
 	unknownExpAt map[string]time.Time
+
+	// mu guards admission to tokenRefreshWG, including calls outside Run.
+	tokenRefreshStopped bool
+	tokenRefreshWG      sync.WaitGroup
 }
 
 func New(cfg Config) *Scheduler {
@@ -148,6 +152,15 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
+// StopTokenRefreshes closes admission and waits for in-flight token exchanges
+// and credential writes, including ones triggered by detached quota refreshes.
+func (s *Scheduler) StopTokenRefreshes() {
+	s.mu.Lock()
+	s.tokenRefreshStopped = true
+	s.mu.Unlock()
+	s.tokenRefreshWG.Wait()
+}
+
 func (s *Scheduler) RefreshOneToken(ctx context.Context, uid string) error {
 	return s.RefreshOneTokenIfStale(ctx, uid, "")
 }
@@ -178,6 +191,15 @@ func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessTok
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		s.mu.RLock()
+		if s.tokenRefreshStopped {
+			s.mu.RUnlock()
+			return context.Canceled
+		}
+		s.tokenRefreshWG.Add(1)
+		s.mu.RUnlock()
+		defer s.tokenRefreshWG.Done()
+
 		var flushErr error
 		switch {
 		case quotaTarget != nil:

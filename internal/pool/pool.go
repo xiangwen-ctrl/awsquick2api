@@ -381,15 +381,12 @@ func (p *Pool) AllAccounts(includeDisabled bool) []*auth.Account {
 	return out
 }
 
-func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64, pending bool) *auth.Account {
-	if updated == nil || updated.UID == "" {
-		return nil
-	}
+func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64) (*auth.Account, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[updated.UID]
 	if e == nil || e.credentialVersion != revision {
-		return nil
+		return nil, 0
 	}
 	cp := updated.Clone()
 	if e.acct != nil && strings.TrimSpace(cp.CustomName) == "" {
@@ -398,14 +395,14 @@ func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64, pe
 	if e.acct != nil && !auth.IsDeviceID(cp.DeviceID) && auth.IsDeviceID(e.acct.DeviceID) {
 		cp.DeviceID = e.acct.DeviceID
 	}
-	p.setCredentialLocked(e, cp, pending)
+	p.setCredentialLocked(e, cp, true)
 	if e.disabled && strings.Contains(strings.ToLower(e.disabledReason), "token") {
 		e.disabled = false
 		e.disabledReason = ""
 	}
 	p.dirtyGen++
 	p.signalWaitersLocked()
-	return e.acct.Clone()
+	return e.acct.Clone(), e.credentialVersion
 }
 
 // UpdateQuota replaces the cached quota snapshot for uid. AdvancedEnabled is taken

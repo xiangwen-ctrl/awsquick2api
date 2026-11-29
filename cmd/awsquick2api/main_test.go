@@ -2,16 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"awsquick2api/internal/apikeys"
 	"awsquick2api/internal/auth"
 	"awsquick2api/internal/config"
+	"awsquick2api/internal/pool"
 	"awsquick2api/internal/reqlog"
 )
 
@@ -175,4 +181,153 @@ func TestLoadConfigOrEnvDefaultsAppliesEnvWhenFileMissing(t *testing.T) {
 	if cfg.AuthDir != wantAuth || cfg.DataDir != wantData {
 		t.Fatalf("got auth=%q data=%q, want auth=%q data=%q", cfg.AuthDir, cfg.DataDir, wantAuth, wantData)
 	}
+}
+
+func TestFlushShutdownStateRetriesRotatedCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover bool
+	}{
+		{"storage recovers", true},
+		{"storage remains blocked", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			vault, err := auth.OpenOrCreateVault(filepath.Join(root, "encryption.key"), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateFile := filepath.Join(root, "state.json")
+			store := pool.CredentialStore{Pool: pool.New(pool.Config{StateFile: stateFile}), Dir: filepath.Join(root, "auths"), Vault: vault}
+			keys, err := apikeys.NewStore("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			account := &auth.Account{
+				UID: "soc_shutdown", Provider: auth.ProviderSocial,
+				AccessToken: "original-access", RefreshToken: "original-refresh",
+			}
+			if saved, err := store.Put(account, false, false); err != nil || !saved {
+				t.Fatalf("initial credential write: %v", err)
+			}
+
+			credentialPath := filepath.Join(store.Dir, account.UID+".json")
+			backupPath := credentialPath + ".bak"
+			if err := os.Rename(credentialPath, backupPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(credentialPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() {
+				t.Helper()
+				if err := os.Remove(credentialPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(backupPath, credentialPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rotated, version := store.Pool.CredentialSnapshot(account.UID)
+			rotated.AccessToken, rotated.RefreshToken = "rotated-access", "rotated-refresh"
+			if saved, err := store.CommitRefresh(account.UID, version, rotated); err == nil || saved == nil {
+				t.Fatalf("expected failed write of a successful refresh: %v", err)
+			}
+			if current := store.Pool.AuthByUID(account.UID); current.RefreshToken != rotated.RefreshToken || len(store.PendingUIDs()) != 1 {
+				t.Fatal("rotation was not retained in memory for retry")
+			}
+			if tc.recover {
+				restore()
+			}
+
+			var logs bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(prev) })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			flushShutdownState(ctx, func() {}, store, keys)
+
+			wantPending, wantAccess, wantRefresh := 0, rotated.AccessToken, rotated.RefreshToken
+			if !tc.recover {
+				wantPending, wantAccess, wantRefresh = 1, account.AccessToken, account.RefreshToken
+				restore()
+			}
+			if got := len(store.PendingUIDs()); got != wantPending {
+				t.Errorf("pending credentials = %d, want %d", got, wantPending)
+			}
+			if got := strings.Contains(logs.String(), "could not persist credentials for 1 account(s)"); got != !tc.recover {
+				t.Errorf("unexpected shutdown credential report: %s", logs.String())
+			}
+			loaded, err := auth.LoadDir(store.Dir, vault)
+			if err != nil || len(loaded) != 1 || loaded[0].AccessToken != wantAccess || loaded[0].RefreshToken != wantRefresh {
+				t.Fatalf("reload after shutdown did not find the expected credentials: %v", err)
+			}
+			for _, name := range []string{credentialPath, stateFile} {
+				raw, err := os.ReadFile(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, token := range []string{account.AccessToken, account.RefreshToken, rotated.AccessToken, rotated.RefreshToken} {
+					if bytes.Contains(raw, []byte(token)) || strings.Contains(logs.String(), token) {
+						t.Fatal("credential leaked to disk or log")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFlushShutdownStateHasDeadline(t *testing.T) {
+	vault, err := auth.NewVaultFromKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := pool.CredentialStore{Pool: pool.New(pool.Config{}), Dir: t.TempDir(), Vault: vault}
+	account := &auth.Account{UID: "pending", Provider: auth.ProviderSocial}
+	if saved, err := store.Put(account, false, false); err != nil || !saved {
+		t.Fatalf("initial credential write: %v", err)
+	}
+	blocked := store
+	blocked.Dir = filepath.Join(store.Dir, account.UID+".json")
+	rotated, version := store.Pool.CredentialSnapshot(account.UID)
+	rotated.RefreshToken = "rotated-refresh"
+	if saved, err := blocked.CommitRefresh(account.UID, version, rotated); err == nil || saved == nil {
+		t.Fatalf("expected pending credentials after disk error: %v", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(prev)
+
+		keys, err := apikeys.NewStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		timer := time.AfterFunc(2*time.Second, unblock)
+		defer timer.Stop()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		start := time.Now()
+		flushShutdownState(ctx, func() { <-release }, store, keys)
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Errorf("shutdown returned in %s, want the one-second timeout", elapsed)
+		}
+		if !strings.Contains(logs.String(), "shutdown persistence timed out") ||
+			!strings.Contains(logs.String(), "could not persist credentials for 1 account(s)") {
+			t.Errorf("missing shutdown timeout or pending count: %s", logs.String())
+		}
+		unblock()
+		synctest.Wait()
+		if len(store.PendingUIDs()) != 1 {
+			t.Error("a writer unblocked after the deadline started another credential write")
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"awsquick2api/internal/auth"
@@ -477,4 +478,55 @@ func TestOldLeaseRefreshResultCannotChangeReaddedAccount(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStopTokenRefreshesDrainsActiveExchange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		up := &fakeUpstream{refreshFn: func(acct *auth.Account) (*auth.Account, error) {
+			if acct.UID == "active" {
+				close(started)
+				<-release
+			}
+			next := acct.Clone()
+			next.RefreshToken = "rotated-refresh"
+			return next, nil
+		}}
+		p := pool.New(pool.Config{})
+		p.SyncAccounts([]*auth.Account{newAcct("active", 0), newAcct("idle", 0)})
+		vault, err := auth.NewVaultFromKey(make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		s := New(Config{Pool: p, Upstream: up, Vault: vault, AuthDir: dir})
+		result := make(chan error, 1)
+		go func() { result <- s.RefreshOneToken(t.Context(), "active") }()
+		<-started
+
+		stopped := make(chan struct{})
+		go func() {
+			s.StopTokenRefreshes()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("shutdown missed a credential writer outside the periodic scheduler")
+		default:
+		}
+		if err := s.RefreshOneToken(t.Context(), "idle"); !errors.Is(err, context.Canceled) || up.refreshCount("idle") != 0 {
+			t.Errorf("shutdown admitted a new token exchange: %v", err)
+		}
+		close(release)
+		<-stopped
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		disk, err := auth.LoadDir(dir, vault)
+		if err != nil || len(disk) != 1 || disk[0].RefreshToken != "rotated-refresh" {
+			t.Fatalf("shutdown did not let the active rotation reach disk: %v", err)
+		}
+	})
 }

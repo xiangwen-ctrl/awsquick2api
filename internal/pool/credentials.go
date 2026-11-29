@@ -149,12 +149,17 @@ func (s CredentialStore) CommitRefresh(uid string, version uint64, updated *auth
 		updated = updated.Clone()
 		updated.CustomName = current.CustomName
 		updated.DeviceID = current.DeviceID
-		err := s.save(updated)
-		saved = s.Pool.updateRefreshedAccount(updated, version, err != nil)
-		if err != nil {
-			return fmt.Errorf("persist refreshed credentials: %w", err)
+		if !auth.IsDeviceID(updated.DeviceID) {
+			updated.DeviceID = auth.NewUUID()
 		}
-		return nil
+		// Publish the rotation as pending before attempting I/O so a stalled
+		// write is included in the shutdown report.
+		var rotatedVersion uint64
+		saved, rotatedVersion = s.Pool.updateRefreshedAccount(updated, version)
+		if saved == nil {
+			return nil
+		}
+		return s.persistPending(saved, rotatedVersion)
 	})
 	return saved, err
 }
@@ -213,15 +218,20 @@ func (s CredentialStore) flushPending(uid string, entryLocked func() *entry) (bo
 			return nil
 		}
 		attempted = true
-		if err := s.save(acct); err != nil {
-			return fmt.Errorf("persist refreshed credentials: %w", err)
-		}
-		s.Pool.mu.Lock()
-		if s.Pool.byUID[uid] == e && e.credentialVersion == version {
-			e.credentialPending = false
-		}
-		s.Pool.mu.Unlock()
-		return nil
+		return s.persistPending(acct, version)
 	})
 	return attempted, err
+}
+
+// persistPending runs under the per-UID credential lock.
+func (s CredentialStore) persistPending(acct *auth.Account, version uint64) error {
+	if err := s.save(acct); err != nil {
+		return fmt.Errorf("persist refreshed credentials: %w", err)
+	}
+	s.Pool.mu.Lock()
+	defer s.Pool.mu.Unlock()
+	if e := s.Pool.byUID[acct.UID]; e != nil && e.credentialVersion == version {
+		e.credentialPending = false
+	}
+	return nil
 }
