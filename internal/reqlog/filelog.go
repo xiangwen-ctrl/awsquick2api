@@ -6,7 +6,11 @@ import (
 	"sync"
 )
 
-const defaultLogRotateBytes int64 = 5 << 20
+const (
+	defaultLogRotateBytes int64 = 5 << 20
+	// RuntimeLogFile starts a new generation so old logs stay outside exports.
+	RuntimeLogFile = "awsquick2api-v2.log"
+)
 
 type RotatingFileWriter struct {
 	path     string

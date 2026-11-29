@@ -276,6 +276,32 @@ func buildCatalog(specs []ModelSpec, claudeAliases []ClaudeAlias) *ModelCatalog 
 	return c
 }
 
+// LogModelID returns a canonical identifier from the local catalog for logging.
+func (c *ModelCatalog) LogModelID(model string) string {
+	if len(model) > 256 {
+		return ""
+	}
+	key := strings.ToLower(strings.TrimSpace(model))
+	if spec, ok := c.byLower[key]; ok {
+		return spec.ID
+	}
+	if spec, ok := c.claudeByLower[key]; ok {
+		return spec.ID
+	}
+	// Effort-qualified IDs are local variants of catalog models.
+	for _, suffix := range []string{"-off", "-low", "-medium", "-high"} {
+		if base, ok := strings.CutSuffix(key, suffix); ok {
+			if spec, ok := c.byLower[base]; ok {
+				return spec.ID + suffix
+			}
+			if spec, ok := c.claudeByLower[base]; ok {
+				return spec.ID + suffix
+			}
+		}
+	}
+	return ""
+}
+
 // Resolve maps a client-requested model ID to an Amazon Quick agent_mode slot, ModelSpec,
 // and optional thinking_effort extracted from a "-off"/"-low"/"-medium"/"-high" suffix.
 func (c *ModelCatalog) Resolve(requested, defaultSlot string, allowClaude bool) (slot string, spec ModelSpec, suffixEffort string, known bool) {

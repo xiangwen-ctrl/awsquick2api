@@ -34,10 +34,10 @@ func (p *Panel) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 	zw := zip.NewWriter(tmp)
 	added := 0
 
-	// 1. Export on-disk rotating log file(s), scrubbing every line defensively.
-	if p.cfg.LogFilePath != "" {
-		for _, candidate := range []string{p.cfg.LogFilePath, p.cfg.LogFilePath + ".1"} {
-			if ok, werr := addScrubbedFileToZip(zw, filepath.Base(candidate), candidate); werr != nil {
+	// The current runtime generation excludes unstructured logs written by older versions.
+	if filepath.Base(p.cfg.LogFilePath) == reqlog.RuntimeLogFile {
+		for _, suffix := range []string{"", ".1"} {
+			if ok, werr := addScrubbedFileToZip(zw, "awsquick2api.log"+suffix, p.cfg.LogFilePath+suffix); werr != nil {
 				_ = zw.Close()
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "pack log file: " + werr.Error()})
 				return
@@ -58,7 +58,11 @@ func (p *Panel) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, ln := range lines {
 				ts := time.UnixMilli(ln.Timestamp).UTC().Format(time.RFC3339)
-				_, _ = fmt.Fprintf(fw, "[%s] %s\n", ts, reqlog.ScrubCredentials(ln.Text))
+				if _, err := fmt.Fprintf(fw, "[%s] %s\n", ts, reqlog.ScrubCredentials(ln.Text)); err != nil {
+					_ = zw.Close()
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "pack memory logs failed"})
+					return
+				}
 			}
 			added++
 		}

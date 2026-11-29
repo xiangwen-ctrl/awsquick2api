@@ -482,7 +482,7 @@ func (c *Client) GetQuota(ctx context.Context, acct *auth.Account) (pool.QuotaIn
 			return q, nil
 		}
 	}
-	return pool.QuotaInfo{Known: false, UpdatedAt: time.Now().UnixMilli(), UnavailableReason: "上游未提供额度数据"}, nil
+	return pool.QuotaInfo{Known: false, UpdatedAt: time.Now().UnixMilli(), UnavailableReason: pool.QuotaUnavailable}, nil
 }
 
 // CheckSpentAllowance queries profile/usage briefly after an upstream turn refusal

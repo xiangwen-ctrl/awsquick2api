@@ -143,14 +143,15 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		return fmt.Errorf("init credential vault: %w", err)
 	}
 
-	rec := reqlog.New(cfg.RequestLogDir(), cfg.Features.RequestArchive)
-	if cfg.Features.RequestArchive {
-		if loaded := rec.LoadFromArchive(); loaded > 0 {
-			log.Printf("[reqlog] restored %d archived metadata record(s) from %s", loaded, cfg.RequestLogDir())
-		}
-	}
+	accountRefs, refErr := reqlog.OpenAccountRefs(filepath.Join(cfg.DataDir, reqlog.AccountKeyFile))
+	modelsPath := filepath.Join(cfgDir, "models.json")
+	up := upstream.NewClient(cfg.Upstream, upstream.LoadCatalogFile(modelsPath))
+	rec := reqlog.NewWithOptions(cfg.RequestLogDir(), false, reqlog.Options{
+		AccountRefs: accountRefs,
+		ModelID:     func(model string) string { return up.GetCatalog().LogModelID(model) },
+	})
 
-	logFilePath := filepath.Join(cfg.DataDir, "awsquick2api.log")
+	logFilePath := filepath.Join(cfg.DataDir, reqlog.RuntimeLogFile)
 	if logFileHint != nil {
 		*logFileHint = logFilePath
 	}
@@ -166,11 +167,22 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 			defer func() { _ = fileLog.Close() }()
 		}
 	}
+	if refErr != nil {
+		log.Printf("WARN: [reqlog] account logging key unavailable; account references and legacy archive migration disabled")
+	} else if err := rec.MigrateArchive(); err != nil {
+		log.Printf("WARN: [reqlog] legacy request archive migration incomplete; will retry at next startup")
+	}
+	if cfg.Features.RequestArchive {
+		if loaded := rec.LoadFromArchive(); loaded > 0 {
+			log.Printf("[reqlog] restored %d archived metadata record(s)", loaded)
+		}
+		rec.SetArchive(true)
+	}
 	if created {
 		log.Printf("[config] %s not found; generated default config with independent api_key and admin_key (read them from %s)", absCfgPath, absCfgPath)
 	}
 
-	accts, err := auth.LoadDir(cfg.AuthDir, vault)
+	accts, err := auth.LoadDirWithAccountRefs(cfg.AuthDir, vault, accountRefs)
 	if err != nil {
 		rec.Close()
 		return fmt.Errorf("load auths from %s: %w", cfg.AuthDir, err)
@@ -187,10 +199,9 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		Strategy:        cfg.Pool.SelectionStrategy,
 	})
 	p.SyncAccounts(accts)
-
-	modelsPath := filepath.Join(cfgDir, "models.json")
-	cat := upstream.LoadCatalogFile(modelsPath)
-	up := upstream.NewClient(cfg.Upstream, cat)
+	if err := p.Flush(); err != nil {
+		log.Printf("WARN: [pool] account state write failed; will retry")
+	}
 
 	sess := session.New(time.Duration(cfg.Session.TTLMinutes) * time.Minute)
 	sess.UpdateConfig(cfg.Session.Enabled, time.Duration(cfg.Session.TTLMinutes)*time.Minute)
@@ -202,6 +213,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		Upstream:            up,
 		Vault:               vault,
 		AuthDir:             cfg.AuthDir,
+		AccountRefs:         accountRefs,
 		QuotaEnabled:        cfg.Schedule.QuotaRefreshEnabled,
 		QuotaInterval:       time.Duration(cfg.Schedule.QuotaRefreshMinutes) * time.Minute,
 		TokenRefreshEnabled: cfg.Schedule.TokenRefreshEnabled,
@@ -218,7 +230,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 			if _, err := store.Put(acct, true, true); err != nil {
 				return err
 			}
-			log.Printf("[auth] added/updated account uid=%s provider=%s", acct.UID, acct.Provider)
+			log.Printf("[auth] added/updated account_ref=%s provider=%s", accountRefs.Ref(acct.UID), auth.NormalizeProvider(acct.Provider))
 			go func(uid string) {
 				qctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -252,6 +264,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		Scheduler:   sch,
 		Session:     sess,
 		ReqLog:      rec,
+		AccountRefs: accountRefs,
 		APIKeys:     keyStore,
 		Live:        live,
 		CallbackMgr: cbMgr,
@@ -276,7 +289,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 			for _, uid := range uids {
 				qctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				if _, err := sch.RefreshOneQuota(qctx, uid); err != nil {
-					log.Printf("WARN: [panel] quota sync after import uid=%s: %v", uid, err)
+					log.Printf("WARN: [panel] quota sync after import failed account_ref=%s", accountRefs.Ref(uid))
 				}
 				cancel()
 			}
@@ -332,6 +345,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		Session:                 sess,
 		Live:                    live,
 		ReqLog:                  rec,
+		AccountRefs:             accountRefs,
 		APIKeys:                 keyStore,
 		Panel:                   pn,
 		MaxPayloadBytes:         cfg.Server.MaxPayloadBytes,

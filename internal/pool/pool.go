@@ -406,11 +406,17 @@ func (p *Pool) updateRefreshedAccount(updated *auth.Account, pending bool) *auth
 
 // UpdateQuota replaces the cached quota snapshot for uid. AdvancedEnabled is taken
 // from q only when it is authoritative (q.AdvancedKnown, or a positive q.AdvancedEnabled);
-// otherwise the previous value is kept. UnavailableReason is credential-scrubbed.
+// otherwise the previous value is kept.
 func (p *Pool) UpdateQuota(uid string, q QuotaInfo) {
-	q.UnavailableReason = reqlog.ScrubCredentials(q.UnavailableReason)
+	p.UpdateQuotaForCredential(uid, 0, q)
+}
+
+// UpdateQuotaForCredential applies a quota snapshot only to the queried credential
+// revision. A zero revision is reserved for callers with an authoritative snapshot.
+func (p *Pool) UpdateQuotaForCredential(uid string, revision uint64, q QuotaInfo) {
+	q.UnavailableReason = quotaUnavailableReason(q.UnavailableReason)
 	p.mu.Lock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.byUID[uid]; e != nil && (revision == 0 || e.credentialVersion == revision) {
 		switch {
 		case q.AdvancedEnabled:
 			q.AdvancedKnown = true
@@ -429,12 +435,35 @@ func (p *Pool) UpdateQuota(uid string, q QuotaInfo) {
 	p.mu.Unlock()
 }
 
+const (
+	QuotaRefreshFailed = "quota_refresh_failed"
+	QuotaUnavailable   = "上游未提供额度数据"
+)
+
+// quotaUnavailableReason constrains upstream quota diagnostics to local messages.
+func quotaUnavailableReason(reason string) string {
+	switch reason {
+	case "", QuotaUnavailable:
+		return reason
+	default:
+		return QuotaRefreshFailed
+	}
+}
+
 // MarkQuotaError records a transient quota-fetch failure for uid without discarding
-// the last cached quota snapshot; only UnavailableReason (credential-scrubbed) is set.
+// the last cached quota snapshot; only UnavailableReason is set.
 func (p *Pool) MarkQuotaError(uid, reason string) {
-	reason = reqlog.ScrubCredentials(strings.TrimSpace(reason))
+	p.markQuotaError(uid, 0, quotaUnavailableReason(reason))
+}
+
+// MarkQuotaErrorForCredential records a refresh failure for the queried revision.
+func (p *Pool) MarkQuotaErrorForCredential(uid string, revision uint64) {
+	p.markQuotaError(uid, revision, QuotaRefreshFailed)
+}
+
+func (p *Pool) markQuotaError(uid string, revision uint64, reason string) {
 	p.mu.Lock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.byUID[uid]; e != nil && (revision == 0 || e.credentialVersion == revision) {
 		if !e.quota.Known && e.quota.UpdatedAt == 0 {
 			e.quota.UpdatedAt = time.Now().UnixMilli()
 		}

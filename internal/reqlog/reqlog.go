@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"awsquick2api/internal/safefile"
 )
 
 const (
@@ -26,7 +28,7 @@ const (
 	archiveRetainDays   = 14
 	maxArchiveLineBytes = 1 << 20
 	maxPartialBytes     = 8 * 1024
-	maxErrorMsgBytes    = 300
+	archiveVersion      = 2
 )
 
 var (
@@ -55,19 +57,17 @@ const (
 
 // Entry captures sanitized operational metadata only (never dialogue text or credentials).
 type Entry struct {
+	Version          int    `json:"version"`
 	ID               string `json:"id"`
 	Timestamp        int64  `json:"ts"`
 	Path             string `json:"path"`
 	RequestedModel   string `json:"requested_model"`
 	ModelSlot        string `json:"model_slot"`
 	ActualModel      string `json:"actual_model,omitempty"`
-	AccountUID       string `json:"account_uid,omitempty"`
-	AccountLabel     string `json:"account_label,omitempty"`
+	AccountRef       string `json:"account_ref,omitempty"`
 	KeyID            string `json:"key_id,omitempty"`
-	KeyName          string `json:"key_name,omitempty"`
 	Status           int    `json:"status"`
 	ErrorCode        string `json:"error_code,omitempty"`
-	ErrorMessage     string `json:"error_message,omitempty"`
 	ThreadReused     bool   `json:"thread_reused,omitempty"`
 	EmptyRetried     bool   `json:"empty_retried,omitempty"`
 	Stream           bool   `json:"stream"`
@@ -104,7 +104,8 @@ type archiveCmd struct {
 
 // Recorder manages metadata-only request history, optional JSONL archive, and runtime log ring.
 type Recorder struct {
-	dir string
+	dir     string
+	options Options
 
 	mu           sync.Mutex
 	sendMu       sync.RWMutex // guards blocking sends on archiveCh against close
@@ -135,9 +136,20 @@ type Recorder struct {
 	partial  string
 }
 
+type Options struct {
+	AccountRefs *AccountRefs
+	// ModelID returns a model identifier from the local catalog, or an empty string.
+	ModelID func(string) string
+}
+
 func New(dir string, archive bool) *Recorder {
+	return NewWithOptions(dir, archive, Options{})
+}
+
+func NewWithOptions(dir string, archive bool, options Options) *Recorder {
 	r := &Recorder{
 		dir:        dir,
+		options:    options,
 		archive:    archive,
 		entries:    make([]Entry, defaultMaxEntries),
 		maxEntries: defaultMaxEntries,
@@ -208,7 +220,7 @@ func (r *Recorder) Record(e Entry) {
 	if e.Timestamp == 0 {
 		e.Timestamp = time.Now().UnixMilli()
 	}
-	e.ErrorMessage = sanitizeText(e.ErrorMessage, maxErrorMsgBytes)
+	e = r.metadata(e)
 
 	r.mu.Lock()
 	r.totalReqs++
@@ -413,37 +425,96 @@ func (r *Recorder) Recent(limit int) []Entry {
 	return out
 }
 
+func (r *Recorder) archiveFiles() ([]string, error) {
+	dirEntries, err := os.ReadDir(r.dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, ent := range dirEntries {
+		name := ent.Name()
+		if !ent.IsDir() && strings.HasPrefix(name, "requests-") && strings.HasSuffix(name, ".jsonl") {
+			files = append(files, filepath.Join(r.dir, name))
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(files)))
+	return files, nil
+}
+
+// MigrateArchive rewrites legacy files before the archive writer starts.
+// The compatibility reader also drops legacy private fields if migration fails.
+func (r *Recorder) MigrateArchive() error {
+	if r == nil || r.dir == "" || r.options.AccountRefs == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.archiveCh != nil {
+		return errors.New("archive writer already started")
+	}
+	files, err := r.archiveFiles()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var migrationErr error
+	for _, path := range files {
+		err := r.visitArchive(path, func(_ Entry, version int) error {
+			if version < archiveVersion {
+				return errArchiveLegacy
+			}
+			return nil
+		})
+		if errors.Is(err, errArchiveLegacy) {
+			err = safefile.WriteAtomicFunc(path, 0o600, func(w io.Writer) error {
+				enc := json.NewEncoder(w)
+				return r.visitArchive(path, func(e Entry, version int) error {
+					if version > archiveVersion {
+						return errors.New("unsupported archive version")
+					}
+					if e.ID != "" || e.Timestamp != 0 {
+						return enc.Encode(r.metadata(e))
+					}
+					return nil
+				})
+			})
+		}
+		if err != nil {
+			migrationErr = errors.Join(migrationErr, err)
+		}
+	}
+	return migrationErr
+}
+
+var errArchiveLegacy = errors.New("legacy archive record")
+
 func (r *Recorder) LoadFromArchive() int {
 	if r == nil || r.dir == "" {
 		return 0
 	}
-	dirEntries, err := os.ReadDir(r.dir)
+	files, err := r.archiveFiles()
 	if err != nil {
 		return 0
 	}
-	var files []string
-	for _, ent := range dirEntries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.HasPrefix(name, "requests-") && strings.HasSuffix(name, ".jsonl") {
-			files = append(files, name)
-		}
-	}
-	if len(files) == 0 {
-		return 0
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(files)))
-
-	newestFirst := make([]Entry, 0, min(r.maxEntries, 128))
-	for _, name := range files {
-		if len(newestFirst) >= r.maxEntries {
+	newestFirst := make([]Entry, 0, r.maxEntries)
+	for _, path := range files {
+		remaining := r.maxEntries - len(newestFirst)
+		if remaining == 0 {
 			break
 		}
-		loaded := readArchiveFileEntries(filepath.Join(r.dir, name))
-		for i := len(loaded) - 1; i >= 0 && len(newestFirst) < r.maxEntries; i-- {
-			newestFirst = append(newestFirst, loaded[i])
+		last := make([]Entry, remaining)
+		count := 0
+		_ = r.visitArchive(path, func(e Entry, version int) error {
+			if version <= archiveVersion && (e.ID != "" || e.Timestamp != 0) {
+				last[count%remaining] = r.metadata(e)
+				count++
+			}
+			return nil
+		})
+		for i := 0; i < min(count, remaining); i++ {
+			newestFirst = append(newestFirst, last[(count-1-i)%remaining])
 		}
 	}
 	if len(newestFirst) == 0 {
@@ -462,34 +533,88 @@ func (r *Recorder) LoadFromArchive() int {
 	return len(newestFirst)
 }
 
-func readArchiveFileEntries(path string) []Entry {
+func (r *Recorder) visitArchive(path string, visit func(Entry, int) error) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return err
 	}
 	defer f.Close()
-
-	var out []Entry
 	br := bufio.NewReaderSize(f, 64*1024)
 	for {
-		line, rerr := readBoundedArchiveLine(br, maxArchiveLineBytes)
-		if len(line) > 0 {
-			trimmed := strings.TrimSpace(line)
-			if trimmed != "" {
-				var e Entry
-				if err := json.Unmarshal([]byte(trimmed), &e); err == nil && (e.ID != "" || e.Timestamp != 0) {
-					out = append(out, e)
-				}
+		line, oversized, readErr := readBoundedArchiveLine(br, maxArchiveLineBytes)
+		var record struct {
+			Entry
+			AccountUID string `json:"account_uid"`
+		}
+		version := 0
+		if line != "" && json.Unmarshal([]byte(line), &record) == nil {
+			version = record.Version
+			if version < archiveVersion {
+				record.AccountRef = r.options.AccountRefs.Ref(record.AccountUID)
+			}
+		} else {
+			record.Entry = Entry{}
+		}
+		if line != "" || oversized || readErr == nil {
+			if err := visit(record.Entry, version); err != nil {
+				return err
 			}
 		}
-		if rerr != nil {
-			break
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
 		}
 	}
-	return out
 }
 
-func readBoundedArchiveLine(br *bufio.Reader, maxBytes int) (string, error) {
+func (r *Recorder) metadata(e Entry) Entry {
+	e.Version = archiveVersion
+	if !strings.HasPrefix(e.ID, "req_") || !isHexID(e.ID[4:], 8) {
+		e.ID = ""
+	}
+	if !isAccountRef(e.AccountRef) {
+		e.AccountRef = ""
+	}
+	if !strings.HasPrefix(e.KeyID, "key_") || !isHexID(e.KeyID[4:], 6) {
+		e.KeyID = ""
+	}
+	switch e.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses":
+	default:
+		e.Path = ""
+	}
+	switch e.ModelSlot {
+	case "smart", "balanced", "fast", "auto", "advanced", "":
+	default:
+		e.ModelSlot = ""
+	}
+	if r.options.ModelID == nil {
+		e.RequestedModel, e.ActualModel = "", ""
+	} else {
+		e.RequestedModel = ScrubCredentials(r.options.ModelID(e.RequestedModel))
+		e.ActualModel = ScrubCredentials(r.options.ModelID(e.ActualModel))
+	}
+	if e.RequestedModel == "" {
+		e.RequestedModel = e.ModelSlot
+	}
+	switch e.ErrorCode {
+	case "", "request_failed", "client_canceled", "content_filter", "context_length_exceeded", "invalid_json_schema",
+		"invalid_request_error", "invalid_structured_output", "model_not_allowed", "model_not_available",
+		"no_accounts_available", "pool_busy", "rate_limit_exceeded", "thread_resume_frame_limit",
+		"unsupported_image_input", "upstream_empty_response", "upstream_error", "upstream_forbidden",
+		"upstream_incomplete_response", "upstream_session_unavailable", "upstream_timeout", "dlp_inconclusive":
+	default:
+		e.ErrorCode = ""
+	}
+	if e.ErrorCode == "" && e.Status >= 400 {
+		e.ErrorCode = "request_failed"
+	}
+	return e
+}
+
+func readBoundedArchiveLine(br *bufio.Reader, maxBytes int) (string, bool, error) {
 	var buf []byte
 	oversized := false
 	for {
@@ -504,20 +629,20 @@ func readBoundedArchiveLine(br *bufio.Reader, maxBytes int) (string, error) {
 		}
 		if err == nil {
 			if oversized {
-				return "", nil
+				return "", true, nil
 			}
-			return string(buf), nil
+			return string(buf), false, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if oversized {
-			return "", err
+			return "", true, err
 		}
 		if errors.Is(err, io.EOF) {
-			return string(buf), io.EOF
+			return string(buf), false, io.EOF
 		}
-		return "", err
+		return "", false, err
 	}
 }
 
@@ -656,14 +781,6 @@ func scrubCredentials(s string) string {
 
 func isRedactionMarker(v string) bool {
 	return strings.HasPrefix(v, "[REDACTED") || strings.HasPrefix(v, "***")
-}
-
-func sanitizeText(s string, maxBytes int) string {
-	s = scrubCredentials(s)
-	if maxBytes > 0 && len(s) > maxBytes {
-		return truncateUTF8(s, maxBytes)
-	}
-	return s
 }
 
 func truncateUTF8(s string, maxBytes int) string {

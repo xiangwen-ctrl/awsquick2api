@@ -52,6 +52,7 @@ type Config struct {
 	Scheduler      *scheduler.Scheduler
 	Session        *session.Router
 	ReqLog         *reqlog.Recorder
+	AccountRefs    *reqlog.AccountRefs
 	APIKeys        *apikeys.Store
 	Live           *config.LiveHolder
 	CallbackMgr    *auth.CallbackManager
@@ -926,7 +927,7 @@ func (p *Panel) handleModelRename(w http.ResponseWriter, r *http.Request) {
 		n, merr := p.migrateModelRefsLocked(strings.TrimSpace(oldID), newID)
 		resp["config_migrated"] = n
 		if merr != nil {
-			log.Printf("WARN: [panel] model rename %s -> %s: config.json sync failed: %v", oldID, newID, merr)
+			log.Printf("WARN: [panel] config sync after model rename failed")
 			resp["config_sync_error"] = merr.Error()
 		}
 	}
@@ -1146,12 +1147,30 @@ func (p *Panel) handleRequests(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	entries := []reqlog.Entry{}
-	if p.cfg.ReqLog != nil {
-		entries = p.cfg.ReqLog.Recent(limit)
+	entries := p.cfg.ReqLog.Recent(limit)
+	accountLabels := map[string]string{}
+	if p.cfg.AccountRefs != nil && p.cfg.Pool != nil && len(entries) > 0 {
+		for _, account := range p.cfg.Pool.Snapshot() {
+			accountLabels[p.cfg.AccountRefs.Ref(account.UID)] = reqlog.ScrubCredentials(account.DisplayName)
+		}
+	}
+	keyNames := map[string]string{}
+	if len(entries) > 0 {
+		for _, key := range p.cfg.APIKeys.List() {
+			keyNames[key.ID] = reqlog.ScrubCredentials(key.Name)
+		}
+	}
+	type requestView struct {
+		reqlog.Entry
+		AccountLabel string `json:"account_label,omitempty"`
+		KeyName      string `json:"key_name,omitempty"`
+	}
+	views := make([]requestView, 0, len(entries))
+	for _, e := range entries {
+		views = append(views, requestView{e, accountLabels[e.AccountRef], keyNames[e.KeyID]})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"requests": entries,
+		"requests": views,
 	})
 }
 
