@@ -81,8 +81,8 @@ func (p *Panel) handlePlayground(w http.ResponseWriter, r *http.Request) {
 
 	acct := lease.Account
 	if p.cfg.Scheduler != nil && acct.NeedsRefresh(time.Now(), 2*time.Minute) {
-		_ = p.cfg.Scheduler.RefreshOneTokenIfStale(ctx, acct.UID, acct.AccessToken)
-		if fresh := p.cfg.Pool.AuthByUID(acct.UID); fresh != nil {
+		_ = p.cfg.Scheduler.RefreshLeaseTokenIfStale(ctx, lease, acct.AccessToken)
+		if fresh := lease.CurrentAccount(); fresh != nil {
 			acct = fresh
 		}
 	}
@@ -116,7 +116,7 @@ func (p *Panel) handlePlayground(w http.ResponseWriter, r *http.Request) {
 	if totalTok == 0 {
 		totalTok = res.Usage.PromptTokens + res.Usage.CompletionTokens
 	}
-	p.cfg.Pool.MarkSuccess(acct.UID, totalTok)
+	lease.MarkSuccess(totalTok)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"account":           acct.DisplayName(),

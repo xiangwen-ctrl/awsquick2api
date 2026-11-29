@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -169,6 +170,8 @@ func TestPanelV020LogsExportZIPScrubbed(t *testing.T) {
 }
 
 func TestPanelV020PlaygroundEndpoint(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(finish) })
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	sendAIDP := func(conn *websocket.Conn, env map[string]any) {
 		inner, _ := json.Marshal(env)
@@ -209,6 +212,12 @@ func TestPanelV020PlaygroundEndpoint(t *testing.T) {
 			if msg["type"] != "user_message" {
 				continue
 			}
+			payload, _ := msg["payload"].(map[string]any)
+			prompt, _ := payload["text"].(string)
+			if strings.Contains(prompt, "hold playground") {
+				close(started)
+				<-finish
+			}
 			sendAIDP(conn, map[string]any{"type": "thinking_delta", "payload": map[string]any{"delta": "checking"}})
 			sendAIDP(conn, map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Playground OK!"}})
 			sendAIDP(conn, map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 11, "output_tokens": 4, "resolved_model_id": "claude-sonnet-4-6"}})
@@ -218,6 +227,7 @@ func TestPanelV020PlaygroundEndpoint(t *testing.T) {
 		}
 	}))
 	defer mockAWS.Close()
+	defer unblock()
 
 	cfg := config.Default()
 	cfg.APIKey = "qk_pg_test"
@@ -278,6 +288,39 @@ func TestPanelV020PlaygroundEndpoint(t *testing.T) {
 	}
 	if res["ok"] != true || res["text"] != "Playground OK!" || res["reasoning"] != "checking" || res["actual_model"] != "claude-sonnet-4-6" || res["total_tokens"] != float64(15) {
 		t.Fatalf("unexpected playground response: %v", res)
+	}
+
+	const uid = "soc_pg_1"
+	account := p.AuthByUID(uid)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- doPanelReq(pn, http.MethodPost, "/panel/api/playground", host, "", testAdminKey, map[string]any{
+			"model": "amazon-smart", "prompt": "hold playground",
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Playground request did not reach upstream")
+	}
+	p.Remove(uid)
+	p.AddOrUpdate(account)
+	current, err := p.AcquireWith(t.Context(), pool.AcquireOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Release()
+	unblock()
+	select {
+	case w := <-done:
+		if w.Code != http.StatusOK {
+			t.Fatalf("old Playground response = %d, want 200: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("old Playground request did not finish")
+	}
+	if view := p.Snapshot()[0]; view.TotalReqs != 0 || view.TotalTokens != 0 || view.InFlight != 1 {
+		t.Fatalf("old Playground success affected replacement: %+v", view)
 	}
 }
 

@@ -153,6 +153,15 @@ func (s *Scheduler) RefreshOneToken(ctx context.Context, uid string) error {
 }
 
 func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccessToken string) error {
+	return s.refreshTokenIfStale(ctx, uid, staleAccessToken, nil)
+}
+
+// RefreshLeaseTokenIfStale refreshes credentials only for the entry acquired by the request.
+func (s *Scheduler) RefreshLeaseTokenIfStale(ctx context.Context, lease *pool.Lease, staleAccessToken string) error {
+	return s.refreshTokenIfStale(ctx, lease.UID(), staleAccessToken, lease)
+}
+
+func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessToken string, lease *pool.Lease) error {
 	s.mu.RLock()
 	p := s.cfg.Pool
 	up := s.cfg.Upstream
@@ -169,12 +178,27 @@ func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccess
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := store.FlushPending(uid); err != nil {
-			return err
+		var flushErr error
+		if lease == nil {
+			_, flushErr = store.FlushPending(uid)
+		} else {
+			_, flushErr = store.FlushPendingForLease(lease)
 		}
-		acct, version := p.CredentialSnapshot(uid)
-		if acct == nil {
-			return fmt.Errorf("account %q not found", uid)
+		if flushErr != nil {
+			return flushErr
+		}
+		var acct *auth.Account
+		var version uint64
+		if lease != nil {
+			acct, version = p.CredentialSnapshotForLease(lease)
+			if acct == nil {
+				return nil
+			}
+		} else {
+			acct, version = p.CredentialSnapshot(uid)
+			if acct == nil {
+				return fmt.Errorf("account %q not found", uid)
+			}
 		}
 		if staleAccessToken != "" && acct.AccessToken != staleAccessToken {
 			return nil

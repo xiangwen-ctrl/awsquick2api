@@ -695,9 +695,9 @@ func (h *Handler) runChatTurn(
 			// never drops a single-use rotated refresh token from the IdP.
 			if h.cfg.Scheduler != nil && acct.NeedsRefresh(time.Now(), 2*time.Minute) {
 				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
-				_ = h.cfg.Scheduler.RefreshOneTokenIfStale(rctx, acct.UID, acct.AccessToken)
+				_ = h.cfg.Scheduler.RefreshLeaseTokenIfStale(rctx, lease, acct.AccessToken)
 				rcancel()
-				if fresh := h.cfg.Pool.AuthByUID(acct.UID); fresh != nil {
+				if fresh := lease.CurrentAccount(); fresh != nil {
 					acct = fresh
 				}
 			}
@@ -799,7 +799,7 @@ func (h *Handler) runChatTurn(
 				}
 
 				if cerr == nil {
-					h.cfg.Pool.MarkSuccess(acct.UID, res.Usage.TotalTokens)
+					lease.MarkSuccess(res.Usage.TotalTokens)
 					if h.cfg.Session != nil && sessKey != "" {
 						h.cfg.Session.Bind(sessKey, acct.UID, req.ConversationID)
 					}
@@ -843,13 +843,13 @@ func (h *Handler) runChatTurn(
 					authRefreshed = true
 					log.Printf("[server] 401 on account_ref=%s; attempting token refresh and single retry", h.cfg.AccountRefs.Ref(acct.UID))
 					rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
-					rerr := h.cfg.Scheduler.RefreshOneTokenIfStale(rctx, acct.UID, acct.AccessToken)
+					rerr := h.cfg.Scheduler.RefreshLeaseTokenIfStale(rctx, lease, acct.AccessToken)
 					rcancel()
 					if ctx.Err() != nil {
 						recordResult(acct, 499, "client_canceled", nil)
 						return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}, false
 					}
-					if fresh := h.cfg.Pool.AuthByUID(acct.UID); fresh != nil && fresh.AccessToken != acct.AccessToken {
+					if fresh := lease.CurrentAccount(); fresh != nil && fresh.AccessToken != acct.AccessToken {
 						acct = fresh
 						continue
 					}
@@ -859,7 +859,7 @@ func (h *Handler) runChatTurn(
 							log.Printf("WARN: [server] account_ref=%s refresh expired; rotating", h.cfg.AccountRefs.Ref(acct.UID))
 							alreadyPenalized = true
 						} else {
-							h.cfg.Pool.MarkSoftFailure(acct.UID, "401_refresh_failed")
+							lease.MarkSoftFailure("401_refresh_failed")
 							alreadyPenalized = true
 						}
 					}
@@ -869,9 +869,9 @@ func (h *Handler) runChatTurn(
 				// already been committed (only retrying/rotating is skipped post-commit).
 				if !alreadyPenalized {
 					if uerr.IsRateLimit() {
-						h.cfg.Pool.MarkRateLimited(acct.UID, "quota_exhausted", uerr.RetryAfter)
+						lease.MarkRateLimited("quota_exhausted", uerr.RetryAfter)
 					} else if uerr.ShouldSwitchAccount() {
-						h.cfg.Pool.MarkSoftFailure(acct.UID, fmt.Sprintf("http_%d_%s", uerr.StatusCode, uerr.Kind))
+						lease.MarkSoftFailure(fmt.Sprintf("http_%d_%s", uerr.StatusCode, uerr.Kind))
 					}
 				}
 

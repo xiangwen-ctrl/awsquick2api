@@ -377,14 +377,14 @@ func (p *Pool) AllAccounts(includeDisabled bool) []*auth.Account {
 	return out
 }
 
-func (p *Pool) updateRefreshedAccount(updated *auth.Account, pending bool) *auth.Account {
+func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64, pending bool) *auth.Account {
 	if updated == nil || updated.UID == "" {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[updated.UID]
-	if !ok {
+	e := p.byUID[updated.UID]
+	if e == nil || e.credentialVersion != revision {
 		return nil
 	}
 	cp := updated.Clone()
@@ -523,14 +523,22 @@ func (p *Pool) HasAdvancedAccount() bool {
 }
 
 func (p *Pool) Disable(uid, reason string) {
+	p.disable(uid, 0, reason)
+}
+
+func (p *Pool) disable(uid string, revision uint64, reason string) {
 	p.mu.Lock()
-	if e, ok := p.byUID[uid]; ok {
+	e := p.byUID[uid]
+	changed := e != nil && (revision == 0 || e.credentialVersion == revision)
+	if changed {
 		e.disabled = true
 		e.disabledReason = reqlog.ScrubCredentials(strings.TrimSpace(reason))
 		p.dirtyGen++
 	}
 	p.mu.Unlock()
-	_ = p.Flush()
+	if changed || revision == 0 {
+		_ = p.Flush()
+	}
 }
 
 func (p *Pool) Revive(uid string) bool {
@@ -555,8 +563,12 @@ func (p *Pool) Revive(uid string) bool {
 
 // MarkSuccess resets consecutive failures and updates usage counters.
 func (p *Pool) MarkSuccess(uid string, totalTokens int) {
+	p.markSuccess(uid, nil, totalTokens)
+}
+
+func (p *Pool) markSuccess(uid string, lease *Lease, totalTokens int) {
 	p.mu.Lock()
-	if e, ok := p.byUID[uid]; ok {
+	if e := p.entryForLocked(uid, lease); e != nil {
 		e.consecFails = 0
 		e.softHits = 0
 		e.totalReqs++
@@ -571,9 +583,13 @@ func (p *Pool) MarkSuccess(uid string, totalTokens int) {
 // MarkSoftFailure applies exponential backoff cooldown and trips the circuit breaker
 // after BreakerThresh consecutive failures.
 func (p *Pool) MarkSoftFailure(uid, reason string) time.Duration {
+	return p.markSoftFailure(uid, nil, reason)
+}
+
+func (p *Pool) markSoftFailure(uid string, lease *Lease, reason string) time.Duration {
 	p.mu.Lock()
-	e, ok := p.byUID[uid]
-	if !ok {
+	e := p.entryForLocked(uid, lease)
+	if e == nil {
 		p.mu.Unlock()
 		return 0
 	}
@@ -600,9 +616,13 @@ func (p *Pool) MarkSoftFailure(uid, reason string) time.Duration {
 
 // MarkRateLimited cools an account for an explicit retryAfter duration (e.g., from quota reset time).
 func (p *Pool) MarkRateLimited(uid, reason string, retryAfter time.Duration) time.Duration {
+	return p.markRateLimited(uid, nil, reason, retryAfter)
+}
+
+func (p *Pool) markRateLimited(uid string, lease *Lease, reason string, retryAfter time.Duration) time.Duration {
 	p.mu.Lock()
-	e, ok := p.byUID[uid]
-	if !ok {
+	e := p.entryForLocked(uid, lease)
+	if e == nil {
 		p.mu.Unlock()
 		return 0
 	}
@@ -625,44 +645,55 @@ func (p *Pool) MarkRateLimited(uid, reason string, retryAfter time.Duration) tim
 	return retryAfter
 }
 
-// Lease represents an acquired concurrency slot on an account.
+// Lease represents an acquired concurrency slot on a specific pool entry. Use it by pointer.
 type Lease struct {
 	pool     *Pool
+	uid      string
+	entry    *entry
 	Account  *auth.Account
-	released bool
-	mu       sync.Mutex
+	released bool // guarded by pool.mu
+}
+
+// entryForLocked resolves a UID, optionally requiring ownership by an active lease.
+func (p *Pool) entryForLocked(uid string, lease *Lease) *entry {
+	e := p.byUID[uid]
+	if lease != nil && (lease.pool != p || lease.entry != e || lease.released) {
+		return nil
+	}
+	return e
+}
+
+// UID returns the account UID captured when the slot was acquired.
+func (l *Lease) UID() string { return l.uid }
+
+// MarkSuccess records usage for the leased entry while it remains in the pool.
+func (l *Lease) MarkSuccess(totalTokens int) {
+	l.pool.markSuccess(l.uid, l, totalTokens)
+}
+
+// MarkSoftFailure applies failure accounting to the leased entry while it remains in the pool.
+func (l *Lease) MarkSoftFailure(reason string) time.Duration {
+	return l.pool.markSoftFailure(l.uid, l, reason)
+}
+
+// MarkRateLimited cools the leased entry while it remains in the pool.
+func (l *Lease) MarkRateLimited(reason string, retryAfter time.Duration) time.Duration {
+	return l.pool.markRateLimited(l.uid, l, reason, retryAfter)
 }
 
 func (l *Lease) Release() {
-	if l == nil {
+	if l == nil || l.pool == nil {
 		return
 	}
-	l.mu.Lock()
-	if l.released {
-		l.mu.Unlock()
-		return
-	}
-	l.released = true
-	uid := ""
-	if l.Account != nil {
-		uid = l.Account.UID
-	}
-	l.mu.Unlock()
-
-	if uid != "" && l.pool != nil {
-		l.pool.release(uid)
-	}
-}
-
-func (p *Pool) release(uid string) {
+	p := l.pool
 	p.mu.Lock()
-	if e, ok := p.byUID[uid]; ok {
-		if e.inFlight > 0 {
-			e.inFlight--
-		}
+	defer p.mu.Unlock()
+	e := p.entryForLocked(l.uid, l)
+	l.released = true
+	if e != nil && e.inFlight > 0 {
+		e.inFlight--
+		p.signalWaitersLocked()
 	}
-	p.signalWaitersLocked()
-	p.mu.Unlock()
 }
 
 // AcquireOptions configures AcquireWith.
@@ -703,10 +734,10 @@ func (p *Pool) AcquireWith(ctx context.Context, opts AcquireOptions) (*Lease, er
 	for {
 		p.mu.Lock()
 		now := time.Now()
-		acct, anyEligible := p.pickLocked(now, opts)
-		if acct != nil {
+		lease, anyEligible := p.pickLocked(now, opts)
+		if lease != nil {
 			p.mu.Unlock()
-			return &Lease{pool: p, Account: acct}, nil
+			return lease, nil
 		}
 		if !anyEligible {
 			noAttach := opts.RequireAttachments && !p.hasAttachmentAccountLocked(opts.RequireAdvanced)
@@ -795,7 +826,7 @@ func (p *Pool) isEligibleLocked(e *entry, now time.Time) bool {
 
 // pickLocked claims an account for opts. anyEligible reports whether at least one
 // candidate exists (so the caller should wait instead of failing) even if all are busy.
-func (p *Pool) pickLocked(now time.Time, opts AcquireOptions) (acct *auth.Account, anyEligible bool) {
+func (p *Pool) pickLocked(now time.Time, opts AcquireOptions) (lease *Lease, anyEligible bool) {
 	var fresh, exhausted []*entry
 	for _, uid := range p.order {
 		if opts.Exclude[uid] {
@@ -905,12 +936,12 @@ func (p *Pool) chooseLocked(ready []*entry) *entry {
 	return chosen
 }
 
-func (p *Pool) claimLocked(e *entry, now time.Time) *auth.Account {
+func (p *Pool) claimLocked(e *entry, now time.Time) *Lease {
 	e.inFlight++
 	p.pickSeq++
 	e.usedSeq = p.pickSeq
 	e.lastUsed = now
-	return e.acct.Clone()
+	return &Lease{pool: p, uid: e.acct.UID, entry: e, Account: e.acct.Clone()}
 }
 
 func (p *Pool) rebuildOrderLocked() {

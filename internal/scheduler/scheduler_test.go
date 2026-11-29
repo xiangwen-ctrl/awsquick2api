@@ -418,3 +418,57 @@ func TestStaleQuotaRefreshDoesNotChangeReaddedAccount(t *testing.T) {
 		})
 	}
 }
+
+func TestOldLeaseRefreshResultCannotChangeReaddedAccount(t *testing.T) {
+	const uid = "soc_readded_example_com_a1"
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "rotation"},
+		{name: "expired", err: &auth.StepError{Expired: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, finish := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(finish) })
+			defer unblock()
+			up := &fakeUpstream{refreshFn: func(a *auth.Account) (*auth.Account, error) {
+				close(started)
+				<-finish
+				rotated := a.Clone()
+				rotated.AccessToken = "old rotation"
+				return rotated, tc.err
+			}}
+			original := newAcct(uid, time.Now().Add(time.Hour).UnixMilli())
+			s, p := newTestScheduler(up, original)
+			lease, err := p.AcquireWith(t.Context(), pool.AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
+			done := make(chan error, 1)
+			go func() { done <- s.RefreshLeaseTokenIfStale(t.Context(), lease, original.AccessToken) }()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old refresh did not reach upstream")
+			}
+			p.Remove(uid)
+			replacement := original.Clone()
+			replacement.AccessToken = "replacement token"
+			p.AddOrUpdate(replacement)
+			unblock()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("old refresh returned an error after replacement: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("old refresh did not finish")
+			}
+			if !p.IsEligible(uid) || p.AuthByUID(uid).AccessToken != replacement.AccessToken {
+				t.Fatal("old refresh disabled the replacement or changed its credentials")
+			}
+		})
+	}
+}

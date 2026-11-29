@@ -177,6 +177,147 @@ func postJSON(h http.Handler, path, body string) *httptest.ResponseRecorder {
 	return w
 }
 
+func TestOldRequestCannotSettleReaddedAccount(t *testing.T) {
+	protocols := []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"old request"}]}`},
+		{"/v1/messages", `{"model":"amazon-smart","max_tokens":64,"messages":[{"role":"user","content":"old request"}]}`},
+		{"/v1/responses", `{"model":"amazon-smart","input":"old request"}`},
+	}
+	for _, protocol := range protocols {
+		for _, outcome := range []struct {
+			name, errorCode string
+			status          int
+		}{
+			{"success", "", http.StatusOK},
+			{"soft failure", "InternalServerError", http.StatusBadGateway},
+			{"rate limit", "ThrottlingException", http.StatusTooManyRequests},
+		} {
+			t.Run(protocol.path+"/"+outcome.name, func(t *testing.T) {
+				started, finish := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(finish) })
+				mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+					close(started)
+					<-finish
+					if outcome.errorCode == "" {
+						send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "old reply"}})
+						completeTurn(send)
+						return
+					}
+					send(map[string]any{"type": "error", "payload": map[string]any{"code": outcome.errorCode, "message": "old upstream failure"}})
+				})
+				defer unblock()
+				g := newTestGateway(t, mock.URL, "test_token", 1, nil)
+				const uid = "soc_u1_example_com_abcd"
+				old := g.pool.AuthByUID(uid)
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- postJSON(g.h, protocol.path, protocol.body) }()
+				select {
+				case <-started:
+				case w := <-done:
+					t.Fatalf("request finished before reaching upstream: %d %s", w.Code, w.Body.String())
+				case <-time.After(5 * time.Second):
+					t.Fatal("request did not reach upstream")
+				}
+
+				g.pool.Remove(uid)
+				g.pool.AddOrUpdate(old)
+				current, err := g.pool.AcquireWith(t.Context(), pool.AcquireOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer current.Release()
+				g.pool.MarkSuccess(uid, 37)
+				firstCooldown := g.pool.MarkSoftFailure(uid, "replacement failure")
+				before := g.pool.Snapshot()[0]
+				unblock()
+				select {
+				case w := <-done:
+					if w.Code != outcome.status {
+						t.Fatalf("old response status = %d, want %d: %s", w.Code, outcome.status, w.Body.String())
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("old request did not finish")
+				}
+				after := g.pool.Snapshot()[0]
+				if after.TotalReqs != before.TotalReqs || after.TotalTokens != before.TotalTokens ||
+					after.CooldownUntil != before.CooldownUntil || after.CooldownReason != before.CooldownReason {
+					t.Errorf("replacement before and after old completion: requests %d -> %d, tokens %d -> %d, cooldown %q/%d -> %q/%d",
+						before.TotalReqs, after.TotalReqs, before.TotalTokens, after.TotalTokens,
+						before.CooldownReason, before.CooldownUntil, after.CooldownReason, after.CooldownUntil)
+				}
+				if got := g.pool.MarkSoftFailure(uid, "second replacement failure"); got != 2*firstCooldown {
+					t.Errorf("second replacement cooldown = %s, want %s", got, 2*firstCooldown)
+				}
+				if after.InFlight != 1 {
+					t.Errorf("replacement in-flight = %d, want 1", after.InFlight)
+				}
+			})
+		}
+	}
+}
+
+func TestOldUnauthorizedRequestCannotRefreshOrRetryOnReaddedAccount(t *testing.T) {
+	for _, replacementToken := range []string{"old_token", "replacement_token"} {
+		t.Run(replacementToken, func(t *testing.T) {
+			started, finish := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(finish) })
+			var handshakes, refreshes atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case auth.DefaultWSPath:
+					if handshakes.Add(1) == 1 {
+						close(started)
+						<-finish
+					}
+					http.Error(w, "expired", http.StatusUnauthorized)
+				case "/token":
+					refreshes.Add(1)
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer mock.Close()
+			defer unblock()
+			g := newTestGateway(t, mock.URL, "old_token", 1, nil)
+			const uid = "soc_u1_example_com_abcd"
+			replacement := g.pool.AuthByUID(uid)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- postJSON(g.h, "/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"old request"}]}`)
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old request did not reach upstream")
+			}
+			g.pool.Remove(uid)
+			replacement.AccessToken = replacementToken
+			g.pool.AddOrUpdate(replacement)
+			current, err := g.pool.AcquireWith(t.Context(), pool.AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer current.Release()
+			unblock()
+			select {
+			case w := <-done:
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("old response = %d, want 401: %s", w.Code, w.Body.String())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("old request did not finish")
+			}
+			if handshakes.Load() != 1 || refreshes.Load() != 0 {
+				t.Fatalf("old request retried or refreshed after replacement: handshakes=%d refreshes=%d", handshakes.Load(), refreshes.Load())
+			}
+			if view := g.pool.Snapshot()[0]; !view.Healthy || view.InFlight != 1 {
+				t.Fatalf("old 401 affected replacement eligibility or in-flight: %+v", view)
+			}
+		})
+	}
+}
+
 // P0-2: a 401 refresh retry followed by an empty-reply retry used to exit the
 // per-account loop without releasing the lease, permanently consuming in-flight slots.
 func TestLeaseReleasedAfterAuthRefreshAndEmptyRetry(t *testing.T) {
