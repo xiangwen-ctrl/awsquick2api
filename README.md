@@ -215,6 +215,8 @@ curl http://127.0.0.1:8045/v1/chat/completions \
 | `GET` | `/healthz` | 服务与账号池健康探针（供 Docker / 监控调用） | 无 |
 | `GET` | `/panel/` | 内嵌 Web 管理面板（接口位于 `/panel/api/*`） | 仅 `admin_key` |
 
+Anthropic Messages 支持 `output_config.format` 的 `json_schema` 类型。网关将 Schema 加入 Amazon Quick 的提示，并在返回最终文本前本地校验。流式请求也会等校验通过再发送文本。Schema 无效时返回 `400`，最终文本不匹配时返回 `502`。工具调用回合仍使用 `tool_use`。Amazon Quick 的生成过程采用提示约束。
+
 ### 内置模型映射
 
 支持在模型名后追加 `-off` / `-low` / `-medium` / `-high` 控制思考强度（如 `amazon-smart-high`），并自动剥离 `aws-quick/` 与 `qw/` 前缀：

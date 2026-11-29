@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"awsquick2api/internal/config"
+	"awsquick2api/internal/upstream"
 )
 
 func ssePayloads(t *testing.T, body string) []map[string]any {
@@ -504,6 +505,74 @@ func TestStrictSchemaOnBothOpenAIEndpoints(t *testing.T) {
 	}
 	if n := hits.Load(); n != 4 {
 		t.Fatalf("invalid schema reached upstream or completed output was retried: %d", n)
+	}
+}
+
+func TestAnthropicStructuredOutput(t *testing.T) {
+	mock, hits := newMockQuick(t, "", func(send func(map[string]any), prompt string) {
+		text := "ordinary text"
+		if strings.Contains(prompt, "valid answer") {
+			text = `{"answer":"ok"}`
+		} else if strings.Contains(prompt, "wrong type") {
+			text = `{"answer":123}`
+		}
+		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": text}})
+		completeTurn(send)
+	})
+	g := newTestGateway(t, mock.URL, "good_token", 2, nil)
+	const format = `{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}}`
+	for _, tc := range []struct {
+		name, prompt, output, want string
+		stream                     bool
+		status                     int
+	}{
+		{"valid", "valid answer", `{"format":` + format + `}`, `{\"answer\":\"ok\"}`, false, 200},
+		{"stream", "valid answer", `{"effort":"high","format":` + format + `}`, `{\"answer\":\"ok\"}`, true, 200},
+		{"plain text", "reply", `{"format":` + format + `}`, "invalid response", false, 502},
+		{"wrong schema", "wrong type", `{"format":` + format + `}`, "invalid response", true, 502},
+		{"unsupported", "reply", `{"format":{"type":"json_object"}}`, "output_config.format.type", false, 400},
+		{"malformed", "reply", `{"format":[]}`, "output_config.format", true, 400},
+		{"missing schema", "reply", `{"format":{"type":"json_schema"}}`, "output_config.format.schema", false, 400},
+		{"invalid schema", "reply", `{"format":{"type":"json_schema","schema":{"$ref":"https://example.invalid/schema"}}}`, "valid JSON Schema", true, 400},
+		{"missing format", "reply", `{"effort":"medium"}`, "ordinary text", false, 200},
+		{"null format", "reply", `{"format":null}`, "ordinary text", true, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{
+				"model": "claude-sonnet-4-5", "stream": tc.stream, "max_tokens": 256,
+				"messages":      []map[string]any{{"role": "user", "content": tc.prompt}},
+				"output_config": json.RawMessage(tc.output),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := postJSON(g.h, "/v1/messages", string(raw))
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) {
+				t.Fatalf("want %d with %q, got %d %s", tc.status, tc.want, w.Code, w.Body.String())
+			}
+			if tc.status != 200 && (strings.Contains(w.Body.String(), "ordinary text") || strings.Contains(w.Body.String(), `"answer"`) || strings.Contains(w.Body.String(), "event: message_start")) {
+				t.Fatalf("invalid output reached client: %s", w.Body.String())
+			}
+			if tc.stream && tc.status == 200 && !strings.Contains(w.Body.String(), "event: message_stop") {
+				t.Fatalf("missing stream terminator: %s", w.Body.String())
+			}
+		})
+	}
+	if got := hits.Load(); got != 6 {
+		t.Fatalf("want 6 upstream handshakes, got %d", got)
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"reply"}],"output_config":{"effort":"medium","format":`+format+`}}`), &body); err != nil {
+		t.Fatal(err)
+	}
+	req, err := anthropicToChatRequest(body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed := upstream.ParseResponseFormat(req.ResponseFormat)
+	if req.ThinkingEffort != "medium" || parsed.Type != "json_schema" || !parsed.Strict || !strings.Contains(upstream.BuildResponseFormatPrompt(parsed), `"answer"`) {
+		t.Fatalf("effort or schema lost in request mapping: %+v, %+v", req, parsed)
 	}
 }
 

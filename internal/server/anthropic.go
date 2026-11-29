@@ -580,11 +580,29 @@ func anthropicToChatRequest(body map[string]any, headers http.Header) (upstream.
 		}
 	}
 
-	// Translate thinking / output_config.effort.
+	// Translate output configuration while preserving the thinking overrides below.
 	effort := ""
+	var responseFormat any
 	if oc, ok := body["output_config"].(map[string]any); ok {
 		if e, ok := oc["effort"].(string); ok && strings.TrimSpace(e) != "" {
 			effort = e
+		}
+		if raw := oc["format"]; raw != nil {
+			format, ok := raw.(map[string]any)
+			if !ok {
+				return upstream.ChatRequest{}, fmt.Errorf("output_config.format must be an object")
+			}
+			if typ, _ := format["type"].(string); typ != "json_schema" {
+				return upstream.ChatRequest{}, fmt.Errorf("output_config.format.type must be json_schema")
+			}
+			schema, ok := format["schema"].(map[string]any)
+			if !ok {
+				return upstream.ChatRequest{}, fmt.Errorf("output_config.format.schema must be a JSON Schema object")
+			}
+			responseFormat = map[string]any{
+				"type":        "json_schema",
+				"json_schema": map[string]any{"strict": true, "schema": schema},
+			}
 		}
 	}
 	if th, ok := body["thinking"].(map[string]any); ok {
@@ -627,6 +645,7 @@ func anthropicToChatRequest(body map[string]any, headers http.Header) (upstream.
 		Tools:             oaTools,
 		ToolChoice:        toolChoice,
 		ParallelToolCalls: parallelPtr,
+		ResponseFormat:    responseFormat,
 		WebSearch:         webSearchPtr,
 		ConversationID:    convID,
 	}, nil
