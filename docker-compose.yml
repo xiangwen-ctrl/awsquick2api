@@ -8,6 +8,7 @@ services:
     #     GOPROXY: https://proxy.golang.org,direct
     container_name: awsquick2api
     restart: unless-stopped
+    stop_grace_period: 45s
     user: "${PUID:-10001}:${PGID:-10001}"
     ports:
       # 默认仅绑定宿主机回环地址，防止面板与网关暴露到公网；需局域网访问可改为 "8045:8045"

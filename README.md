@@ -67,6 +67,7 @@ docker compose logs -f
 
 > - 首次启动会在 `./storage/` 自动生成 `config.json`、`auths/` 与 `data/`，无需提前手工创建文件；若省略 `PUID`/`PGID`，容器默认以 `10001:10001` 运行（需先执行 `sudo chown -R 10001:10001 storage`）。
 > - 默认仅映射宿主机 `127.0.0.1:8045`，避免服务意外暴露到公网；如需局域网直接访问可修改 `docker-compose.yml` 中的端口映射。
+> - 本项目将 Compose 停止宽限期设为 45 秒。程序默认用 30 秒排空 HTTP 请求（包括 SSE），随后等待 OAuth 回调关闭（最多 2 秒）和凭据、密钥用量及账号池状态刷盘（最多 5 秒），并关闭日志。若修改 `server.shutdown_timeout_seconds`，请同步调整 `stop_grace_period`，为回调、刷盘和日志收尾留出时间。
 > - 如需 Linux `systemd` 原生常驻部署，请参阅 [Linux 部署指南](./docs/LINUX.md)。
 
 ---
