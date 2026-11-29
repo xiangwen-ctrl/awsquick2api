@@ -41,6 +41,7 @@ type Config struct {
 	Session                 *session.Router
 	Live                    *config.LiveHolder
 	ReqLog                  *reqlog.Recorder
+	AccountRefs             *reqlog.AccountRefs
 	APIKeys                 *apikeys.Store
 	Panel                   http.Handler
 	MaxPayloadBytes         int64
@@ -584,7 +585,7 @@ func (h *Handler) runChatTurn(
 		emptyRetried bool
 	)
 
-	recordResult := func(acct *auth.Account, status int, errCode, errMsg string, out *turnOutcome) {
+	recordResult := func(acct *auth.Account, status int, errCode string, out *turnOutcome) {
 		var ttfb time.Duration
 		if out != nil && !out.FirstEventAt.IsZero() {
 			ttfb = out.FirstEventAt.Sub(start)
@@ -611,18 +612,15 @@ func (h *Handler) runChatTurn(
 			ModelSlot:      slot,
 			Status:         status,
 			ErrorCode:      errCode,
-			ErrorMessage:   errMsg,
 			Stream:         req.Stream,
 			TotalMs:        time.Since(start).Milliseconds(),
 			EmptyRetried:   emptyRetried,
 		}
 		if sk != nil {
 			e.KeyID = sk.ID
-			e.KeyName = sk.Name
 		}
 		if acct != nil {
-			e.AccountUID = acct.UID
-			e.AccountLabel = acct.DisplayName()
+			e.AccountRef = h.cfg.AccountRefs.Ref(acct.UID)
 		}
 		if out != nil {
 			e.ActualModel = out.Result.Usage.ResolvedModel
@@ -681,7 +679,7 @@ func (h *Handler) runChatTurn(
 			if lastErr != nil {
 				ue = lastErr
 			}
-			recordResult(lastAcct, ue.StatusCode, ue.Code, ue.Error(), nil)
+			recordResult(lastAcct, ue.StatusCode, ue.Code, nil)
 			return nil, ue
 		}
 
@@ -697,9 +695,9 @@ func (h *Handler) runChatTurn(
 			// never drops a single-use rotated refresh token from the IdP.
 			if h.cfg.Scheduler != nil && acct.NeedsRefresh(time.Now(), 2*time.Minute) {
 				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
-				_ = h.cfg.Scheduler.RefreshOneTokenIfStale(rctx, acct.UID, acct.AccessToken)
+				_ = h.cfg.Scheduler.RefreshLeaseTokenIfStale(rctx, lease, acct.AccessToken)
 				rcancel()
-				if fresh := h.cfg.Pool.AuthByUID(acct.UID); fresh != nil {
+				if fresh := lease.CurrentAccount(); fresh != nil {
 					acct = fresh
 				}
 			}
@@ -789,7 +787,7 @@ func (h *Handler) runChatTurn(
 				if cerr == nil && !res.OutputLimitReached && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
 					if snap.EmptyRetryEnabled && !wasCommitted && !emptyRetried {
 						emptyRetried = true
-						log.Printf("[server] empty reply from acct=%s slot=%s; retrying once", acct.UID, slot)
+						log.Printf("[server] empty reply from account_ref=%s; retrying once", h.cfg.AccountRefs.Ref(acct.UID))
 						continue
 					}
 					cerr = (&upstream.UpstreamError{
@@ -801,7 +799,7 @@ func (h *Handler) runChatTurn(
 				}
 
 				if cerr == nil {
-					h.cfg.Pool.MarkSuccess(acct.UID, res.Usage.TotalTokens)
+					lease.MarkSuccess(res.Usage.TotalTokens)
 					if h.cfg.Session != nil && sessKey != "" {
 						h.cfg.Session.Bind(sessKey, acct.UID, req.ConversationID)
 					}
@@ -819,13 +817,13 @@ func (h *Handler) runChatTurn(
 						Result:       res,
 						EmptyRetried: emptyRetried,
 					}
-					recordResult(acct, http.StatusOK, "", "", resOut)
+					recordResult(acct, http.StatusOK, "", resOut)
 					return resOut, nil, false
 				}
 
 				// Client disconnect / cancel.
 				if ctx.Err() != nil {
-					recordResult(acct, 499, "client_canceled", "client canceled", nil)
+					recordResult(acct, 499, "client_canceled", nil)
 					return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}, false
 				}
 
@@ -843,25 +841,25 @@ func (h *Handler) runChatTurn(
 				alreadyPenalized := false
 				if !wasCommitted && uerr.IsAuthError() && !authRefreshed && h.cfg.Scheduler != nil {
 					authRefreshed = true
-					log.Printf("[server] 401 on acct=%s; attempting token refresh and single retry", acct.UID)
+					log.Printf("[server] 401 on account_ref=%s; attempting token refresh and single retry", h.cfg.AccountRefs.Ref(acct.UID))
 					rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
-					rerr := h.cfg.Scheduler.RefreshOneTokenIfStale(rctx, acct.UID, acct.AccessToken)
+					rerr := h.cfg.Scheduler.RefreshLeaseTokenIfStale(rctx, lease, acct.AccessToken)
 					rcancel()
 					if ctx.Err() != nil {
-						recordResult(acct, 499, "client_canceled", "client canceled", nil)
+						recordResult(acct, 499, "client_canceled", nil)
 						return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}, false
 					}
-					if fresh := h.cfg.Pool.AuthByUID(acct.UID); fresh != nil && fresh.AccessToken != acct.AccessToken {
+					if fresh := lease.CurrentAccount(); fresh != nil && fresh.AccessToken != acct.AccessToken {
 						acct = fresh
 						continue
 					}
 					if rerr != nil {
 						var se *auth.StepError
 						if errors.As(rerr, &se) && se.Expired {
-							log.Printf("WARN: [server] acct=%s refresh expired; rotating", acct.UID)
+							log.Printf("WARN: [server] account_ref=%s refresh expired; rotating", h.cfg.AccountRefs.Ref(acct.UID))
 							alreadyPenalized = true
 						} else {
-							h.cfg.Pool.MarkSoftFailure(acct.UID, "401_refresh_failed")
+							lease.MarkSoftFailure("401_refresh_failed")
 							alreadyPenalized = true
 						}
 					}
@@ -871,9 +869,9 @@ func (h *Handler) runChatTurn(
 				// already been committed (only retrying/rotating is skipped post-commit).
 				if !alreadyPenalized {
 					if uerr.IsRateLimit() {
-						h.cfg.Pool.MarkRateLimited(acct.UID, "quota_exhausted", uerr.RetryAfter)
+						lease.MarkRateLimited("quota_exhausted", uerr.RetryAfter)
 					} else if uerr.ShouldSwitchAccount() {
-						h.cfg.Pool.MarkSoftFailure(acct.UID, fmt.Sprintf("http_%d_%s", uerr.StatusCode, uerr.Kind))
+						lease.MarkSoftFailure(fmt.Sprintf("http_%d_%s", uerr.StatusCode, uerr.Kind))
 					}
 				}
 
@@ -884,7 +882,7 @@ func (h *Handler) runChatTurn(
 
 				// Once stream headers have already been flushed to the client, do not rotate.
 				if wasCommitted || !uerr.ShouldSwitchAccount() {
-					recordResult(acct, uerr.StatusCode, uerr.Code, uerr.Error(), nil)
+					recordResult(acct, uerr.StatusCode, uerr.Code, nil)
 					return nil, uerr, false
 				}
 				return nil, nil, true
@@ -898,18 +896,18 @@ func (h *Handler) runChatTurn(
 	if lastErr == nil {
 		lastErr = &upstream.UpstreamError{StatusCode: http.StatusBadGateway, Code: "upstream_error", Message: "all retry attempts failed"}
 	}
-	recordResult(lastAcct, lastErr.StatusCode, lastErr.Code, lastErr.Error(), nil)
+	recordResult(lastAcct, lastErr.StatusCode, lastErr.Code, nil)
 	return nil, lastErr
 }
 
-func setGatewayResponseHeaders(w http.ResponseWriter, reqID string, acct *auth.Account, actualModel string, threadReused bool) {
+func (h *Handler) setGatewayResponseHeaders(w http.ResponseWriter, reqID string, acct *auth.Account, actualModel string, threadReused bool) {
 	if reqID != "" {
 		w.Header().Set("X-Request-Id", reqID)
 	}
-	if acct != nil && acct.UID != "" {
-		// Never expose the raw UID on public /v1/* responses: it is derived from the
-		// account e-mail. An opaque digest still lets operators correlate requests.
-		w.Header().Set("X-Quick-Account", opaqueAccountID(acct.UID))
+	if acct != nil {
+		if id := h.cfg.AccountRefs.ResponseID(acct.UID); id != "" {
+			w.Header().Set("X-Quick-Account", id)
+		}
 	}
 	if actualModel != "" {
 		w.Header().Set("X-Quick-Actual-Model", actualModel)
@@ -917,12 +915,6 @@ func setGatewayResponseHeaders(w http.ResponseWriter, reqID string, acct *auth.A
 	if threadReused {
 		w.Header().Set("X-Quick-Thread-Reused", "true")
 	}
-}
-
-// opaqueAccountID returns a non-reversible short identifier for an account UID.
-func opaqueAccountID(uid string) string {
-	sum := sha256.Sum256([]byte(uid))
-	return hex.EncodeToString(sum[:])[:12]
 }
 
 func modelCandidates(cat *upstream.ModelCatalog, reqModel, slot string, spec upstream.ModelSpec, suffixEffort string, known bool) []string {

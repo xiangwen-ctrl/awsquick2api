@@ -24,12 +24,27 @@ func (p *Pool) setCredentialLocked(e *entry, acct *auth.Account, pending bool) {
 
 // CredentialSnapshot returns an account together with its current credential revision.
 func (p *Pool) CredentialSnapshot(uid string) (*auth.Account, uint64) {
+	return p.credentialSnapshot(uid, nil)
+}
+
+// CredentialSnapshotForLease returns the current credentials of the leased entry.
+func (p *Pool) CredentialSnapshotForLease(lease *Lease) (*auth.Account, uint64) {
+	return p.credentialSnapshot(lease.uid, lease)
+}
+
+func (p *Pool) credentialSnapshot(uid string, lease *Lease) (*auth.Account, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e := p.byUID[uid]; e != nil && e.acct != nil {
+	if e := p.entryForLocked(uid, lease); e != nil && e.acct != nil {
 		return e.acct.Clone(), e.credentialVersion
 	}
 	return nil, 0
+}
+
+// CurrentAccount returns the latest credentials if the leased entry is still active.
+func (l *Lease) CurrentAccount() *auth.Account {
+	acct, _ := l.pool.CredentialSnapshotForLease(l)
+	return acct
 }
 
 func (s CredentialStore) save(acct *auth.Account) error {
@@ -125,7 +140,7 @@ func (s CredentialStore) CommitRefresh(uid string, version uint64, updated *auth
 		updated.CustomName = current.CustomName
 		updated.DeviceID = current.DeviceID
 		err := s.save(updated)
-		saved = s.Pool.updateRefreshedAccount(updated, err != nil)
+		saved = s.Pool.updateRefreshedAccount(updated, version, err != nil)
 		if err != nil {
 			return fmt.Errorf("persist refreshed credentials: %w", err)
 		}
@@ -136,10 +151,11 @@ func (s CredentialStore) CommitRefresh(uid string, version uint64, updated *auth
 
 // DisableExpired applies an OAuth expiry only to the same credential revision.
 func (s CredentialStore) DisableExpired(uid string, version uint64, reason string) {
+	if version == 0 {
+		return
+	}
 	_ = s.Pool.withUIDLock(s.Pool.credentialLocks, uid, func() error {
-		if current, latest := s.Pool.CredentialSnapshot(uid); current != nil && latest == version {
-			s.Pool.Disable(uid, reason)
-		}
+		s.Pool.disable(uid, version, reason)
 		return nil
 	})
 }
@@ -158,13 +174,24 @@ func (s CredentialStore) PendingUIDs() []string {
 
 // FlushPending retries the latest credentials, without a second token exchange.
 func (s CredentialStore) FlushPending(uid string) (bool, error) {
+	return s.flushPending(uid, nil)
+}
+
+// FlushPendingForLease retries a pending write for the leased entry only.
+func (s CredentialStore) FlushPendingForLease(lease *Lease) (bool, error) {
+	return s.flushPending(lease.uid, lease)
+}
+
+func (s CredentialStore) flushPending(uid string, lease *Lease) (bool, error) {
 	attempted := false
 	err := s.Pool.withUIDLock(s.Pool.credentialLocks, uid, func() error {
 		s.Pool.mu.Lock()
-		e := s.Pool.byUID[uid]
+		e := s.Pool.entryForLocked(uid, lease)
 		var acct *auth.Account
+		var version uint64
 		if e != nil && e.credentialPending {
 			acct = e.acct.Clone()
+			version = e.credentialVersion
 		}
 		s.Pool.mu.Unlock()
 		if acct == nil {
@@ -175,7 +202,9 @@ func (s CredentialStore) FlushPending(uid string) (bool, error) {
 			return fmt.Errorf("persist refreshed credentials: %w", err)
 		}
 		s.Pool.mu.Lock()
-		e.credentialPending = false
+		if s.Pool.byUID[uid] == e && e.credentialVersion == version {
+			e.credentialPending = false
+		}
 		s.Pool.mu.Unlock()
 		return nil
 	})

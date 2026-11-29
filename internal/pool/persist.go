@@ -3,6 +3,7 @@ package pool
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"time"
 
 	"awsquick2api/internal/reqlog"
@@ -27,9 +28,12 @@ type persistedPoolState struct {
 // scrubPersisted redacts credentials from free-text fields before they are written to
 // (or restored from) state.json.
 func scrubPersisted(pe persistedEntry) persistedEntry {
+	if strings.HasPrefix(pe.DisabledReason, "token_expired:") {
+		pe.DisabledReason = "token_expired"
+	}
 	pe.DisabledReason = reqlog.ScrubCredentials(pe.DisabledReason)
 	pe.CooldownReason = reqlog.ScrubCredentials(pe.CooldownReason)
-	pe.Quota.UnavailableReason = reqlog.ScrubCredentials(pe.Quota.UnavailableReason)
+	pe.Quota.UnavailableReason = quotaUnavailableReason(pe.Quota.UnavailableReason)
 	return pe
 }
 
@@ -47,7 +51,12 @@ func (p *Pool) restoreState() {
 	}
 	now := time.Now()
 	for uid, pe := range st.Entries {
-		pe = scrubPersisted(pe)
+		clean := scrubPersisted(pe)
+		if clean.DisabledReason != pe.DisabledReason || clean.CooldownReason != pe.CooldownReason ||
+			clean.Quota.UnavailableReason != pe.Quota.UnavailableReason {
+			p.dirtyGen++
+		}
+		pe = clean
 		e := &entry{
 			disabled:       pe.Disabled,
 			disabledReason: pe.DisabledReason,

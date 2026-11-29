@@ -52,7 +52,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		setGatewayResponseHeaders(w, out.ReqID, out.Account, out.Result.Usage.ResolvedModel, out.Result.ThreadReused)
+		h.setGatewayResponseHeaders(w, out.ReqID, out.Account, out.Result.Usage.ResolvedModel, out.Result.ThreadReused)
 		writeJSON(w, http.StatusOK, buildResponsesObject(respID, created, reqModel, "completed", out.Result, toolSpecs, nil))
 		return
 	}
@@ -171,7 +171,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		started = true
-		setGatewayResponseHeaders(w, reqID, acct, "", false)
+		h.setGatewayResponseHeaders(w, reqID, acct, "", false)
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")

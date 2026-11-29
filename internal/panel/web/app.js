@@ -972,10 +972,23 @@ wire_api = "responses"`;
     renderRequests();
   }
 
+  const requestErrorHints = new Map([
+    ["content_filter", "上游内容规则拦截"],
+    ["context_length_exceeded", "请求超出上下文限制"],
+    ["no_accounts_available", "当前无可用账号"],
+    ["pool_busy", "账号池繁忙"],
+    ["rate_limit_exceeded", "请求触发上游限流或额度限制"],
+    ["upstream_timeout", "等待上游响应超时"],
+    ["upstream_empty_response", "上游返回空响应"],
+    ["client_canceled", "客户端取消请求"],
+  ]);
+
   function renderRequests() {
     const q = $("requests-filter").value.trim().toLowerCase();
     const filtered = q ? requestsCache.filter((r) =>
-      `${r.path} ${r.requested_model} ${r.actual_model} ${r.key_name || "主密钥"} ${r.account_label} ${r.status} ${r.error_code} ${r.error_message}`.toLowerCase().includes(q)
+      [r.id, r.path, r.requested_model, r.actual_model, r.key_name || r.key_id || "主密钥",
+        r.account_ref, r.account_label, r.status, r.error_code, requestErrorHints.get(r.error_code)]
+        .join(" ").toLowerCase().includes(q)
     ) : requestsCache;
     const tbody = $("requests-tbody");
     if (!filtered.length) {
@@ -985,16 +998,16 @@ wire_api = "responses"`;
     tbody.innerHTML = filtered.map((r) => `
       <tr>
         <td>${fmtTime(r.ts)}</td>
-        <td><code>${esc(r.path)}</code>${r.thread_reused ? ' <span class="badge">复用</span>' : ""}</td>
+        <td title="${esc(r.id || "")}"><code>${esc(r.path)}</code>${r.thread_reused ? ' <span class="badge">复用</span>' : ""}</td>
         <td>
           <div><code>${esc(r.requested_model || r.model_slot)}</code></div>
           ${r.actual_model ? `<div class="muted" style="font-size:11px;">${esc(r.actual_model)}</div>` : ""}
         </td>
-        <td>${r.key_name ? `<span class="badge">${esc(r.key_name)}</span>` : `<span class="muted">主密钥</span>`}</td>
-        <td>${esc(r.account_label || r.account_uid || "-")}</td>
+        <td>${r.key_id ? `<span class="badge">${esc(r.key_name || r.key_id)}</span>` : `<span class="muted">主密钥</span>`}</td>
+        <td title="${esc(r.account_ref || "")}">${esc(r.account_label || r.account_ref || "-")}</td>
         <td>
           <span class="pill ${r.status >= 200 && r.status < 300 ? "ok" : "err"}">${r.status}</span>
-          ${r.error_code || r.error_message ? `<div class="muted" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="${esc(r.error_message || r.error_code)}">${esc(r.error_code || r.error_message)}</div>` : ""}
+          ${r.error_code ? `<div class="muted" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="${esc(requestErrorHints.get(r.error_code) || "请求失败")}">${esc(r.error_code)}</div>` : ""}
         </td>
         <td>${r.ttfb_ms || 0} / ${r.total_ms || 0} ms</td>
         <td>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)}</td>

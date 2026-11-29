@@ -115,6 +115,118 @@ func newTestPool(strategy string, maxInFlight int, uids ...string) *Pool {
 	return p
 }
 
+func TestOldLeaseCannotReleaseReaddedAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(*Pool, *auth.Account)
+	}{
+		{"remove and add", func(p *Pool, a *auth.Account) {
+			p.Remove(a.UID)
+			p.AddOrUpdate(a)
+		}},
+		{"sync", func(p *Pool, a *auth.Account) {
+			p.SyncAccounts(nil)
+			p.SyncAccounts([]*auth.Account{a})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPool(StrategySequential, 1, "a1")
+			old, err := p.AcquireWith(t.Context(), AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			releaseOld, oldReleased := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(oldReleased)
+				<-releaseOld
+				old.Release()
+			}()
+			finishOld := sync.OnceFunc(func() {
+				close(releaseOld)
+				<-oldReleased
+			})
+			defer finishOld()
+
+			tc.replace(p, old.Account)
+			current, err := p.AcquireWith(t.Context(), AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer current.Release()
+			finishOld()
+			if got := p.Summary().InFlight; got != 1 {
+				t.Fatalf("replacement in-flight = %d after old release, want 1", got)
+			}
+			if extra, err := p.AcquireWith(t.Context(), AcquireOptions{}); !errors.Is(err, ErrPoolBusy) {
+				extra.Release()
+				t.Fatalf("acquire with replacement at capacity: got %v, want ErrPoolBusy", err)
+			}
+		})
+	}
+}
+
+func TestLeaseReleaseIsConcurrentAndIdempotent(t *testing.T) {
+	p := newTestPool(StrategySequential, 2, "a1")
+	first, err := p.AcquireWith(t.Context(), AcquireOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	second, err := p.AcquireWith(t.Context(), AcquireOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			first.Release()
+		})
+	}
+	close(start)
+	wg.Wait()
+	if got := p.Summary().InFlight; got != 1 {
+		t.Fatalf("in-flight = %d after repeated release, want 1", got)
+	}
+	second.Release()
+	if got := p.Summary().InFlight; got != 0 {
+		t.Fatalf("in-flight = %d after both releases, want 0", got)
+	}
+}
+
+func TestOldLeaseCannotChangeReplacementFailureCounters(t *testing.T) {
+	p := newTestPool(StrategySequential, 1, "a1")
+	old, err := p.AcquireWith(t.Context(), AcquireOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Release()
+	p.Remove(old.UID())
+	p.AddOrUpdate(old.Account)
+	p.MarkSoftFailure(old.UID(), "replacement failure")
+	dirtyGen := p.dirtyGen
+	for _, tc := range []struct {
+		name   string
+		settle func()
+	}{
+		{"success", func() { old.MarkSuccess(10) }},
+		{"soft failure", func() { old.MarkSoftFailure("stale failure") }},
+		{"rate limit", func() { old.MarkRateLimited("stale limit", 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.settle()
+			e := p.byUID[old.UID()]
+			if e.consecFails != 1 || e.softHits != 1 || p.dirtyGen != dirtyGen {
+				t.Fatalf("stale result changed replacement state: consecutive failures=%d soft hits=%d dirty generation=%d (want %d)",
+					e.consecFails, e.softHits, p.dirtyGen, dirtyGen)
+			}
+		})
+	}
+}
+
 // credURL builds a URL with embedded basic-auth credentials at runtime.
 func credURL(marker, host string) string {
 	return "https" + "://" + "user:" + marker + "@" + host

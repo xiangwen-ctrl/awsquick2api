@@ -171,9 +171,9 @@ func TestV020ModelsMetadataSingleModelAndScopedKeys(t *testing.T) {
 		t.Fatalf("scoped Anthropic messages failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// 7. Verify reqlog tagged key_id & key_name, and usage counter hit daily limit (2) -> 3rd call returns 429.
+	// 7. Verify reqlog records the scoped key ID and the third call exceeds the daily limit.
 	recent := rec.Recent(10)
-	if len(recent) < 2 || recent[0].KeyID != view.ID || recent[0].KeyName != "Fast Only Key" {
+	if len(recent) < 2 || recent[0].KeyID != view.ID {
 		t.Fatalf("reqlog missing scoped key tags: %+v", recent)
 	}
 	req = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"amazon-fast","input":"hi"}`))

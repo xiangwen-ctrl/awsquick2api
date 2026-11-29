@@ -1,6 +1,9 @@
 package reqlog
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -87,9 +90,9 @@ func TestRecorderScrubsLogsAndErrors(t *testing.T) {
 	if len(logs) != 1 || strings.Contains(logs[0].Text, "pw123456") {
 		t.Fatalf("log line not scrubbed: %+v", logs)
 	}
-	r.Record(Entry{ID: "req_1", Status: 502, ErrorMessage: "upstream said refresh_token=abcdef123456 invalid"})
+	r.Record(Entry{ID: "req_1", Status: 502, ErrorCode: "upstream said refresh_token=abcdef123456 invalid"})
 	got := r.Recent(1)
-	if len(got) != 1 || strings.Contains(got[0].ErrorMessage, "abcdef123456") {
+	if len(got) != 1 || got[0].ErrorCode != "request_failed" {
 		t.Fatalf("entry error not scrubbed: %+v", got)
 	}
 }
@@ -235,5 +238,162 @@ func TestRecentAndRecentLogsClampLimitToMax(t *testing.T) {
 	}
 	if got := len(r.RecentLogs(-5)); got != 200 {
 		t.Fatalf("RecentLogs(-5) returned %d lines, want default 200", got)
+	}
+}
+
+func TestLegacyArchiveDoesNotRestorePrivateFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "requests-"+time.Now().Format("2006-01-02")+".jsonl")
+	const row = `{"id":"req_0123456789abcdef","ts":1,"status":502,"account_uid":"soc_legacy_example_com_123","account_label":"legacy@example.com","error_code":"legacy-private-code","error_message":"private-body-marker","key_name":"legacy-private-key-name"}`
+	if err := os.WriteFile(path, []byte(row+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := New(dir, false)
+	defer rec.Close()
+	if count := rec.LoadFromArchive(); count != 1 {
+		t.Fatalf("restored %d entries, want 1", count)
+	}
+	raw, err := json.Marshal(rec.Recent(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{"soc_legacy_example_com_123", "legacy@example.com", "private-body-marker", "legacy-private-code", "legacy-private-key-name"} {
+		if strings.Contains(string(raw), private) {
+			t.Errorf("restored request contains %q", private)
+		}
+	}
+	if !strings.Contains(string(raw), "req_0123456789abcdef") || !strings.Contains(string(raw), "502") {
+		t.Fatalf("restored request lost operational metadata: %s", raw)
+	}
+}
+
+func TestAccountRefsConcurrentOpenAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), AccountKeyFile)
+	const uid = "soc_u1_example_com_abcd"
+	unkeyed := sha256.Sum256([]byte(uid))
+	start := make(chan struct{})
+	results := make(chan string, 12)
+	var wg sync.WaitGroup
+	for range cap(results) {
+		wg.Go(func() {
+			<-start
+			refs, err := OpenAccountRefs(path)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			results <- refs.Ref(uid)
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	reopened, err := OpenAccountRefs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := reopened.Ref(uid)
+	for got := range results {
+		if got != ref {
+			t.Fatalf("concurrent opens produced different refs: %s, %s", ref, got)
+		}
+	}
+	header := reopened.ResponseID(uid)
+	if !isAccountRef(ref) || !isHexID(header, 6) || strings.HasPrefix(strings.TrimPrefix(ref, accountRefPrefix), header) || header == hex.EncodeToString(unkeyed[:6]) {
+		t.Fatal("invalid or shared account references")
+	}
+	other, err := OpenAccountRefs(filepath.Join(t.TempDir(), AccountKeyFile))
+	if err != nil || other.Ref(uid) == ref || other.ResponseID(uid) == header {
+		t.Fatalf("different instance reused an identifier: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("logging key mode: %o", info.Mode().Perm())
+		}
+	}
+}
+
+func TestAccountRefsRejectsUnusableKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AccountKeyFile)
+	corrupt := strings.Repeat("x", 33)
+	if err := os.WriteFile(path, []byte(corrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := OpenAccountRefs(path)
+	if err == nil || refs.Ref("legacy_uid") != "" || refs.ResponseID("legacy_uid") != "" {
+		t.Fatalf("corrupt key was accepted: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != corrupt {
+		t.Fatalf("corrupt key was replaced: %v", err)
+	}
+	refs, err = OpenAccountRefs(filepath.Join(path, "key"))
+	if err == nil || refs != nil {
+		t.Fatalf("unwritable key path was accepted: %v", err)
+	}
+}
+
+func TestArchiveMigrationMixedVersionsAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "requests-"+time.Now().Format("2006-01-02")+".jsonl")
+	refs, err := OpenAccountRefs(filepath.Join(t.TempDir(), AccountKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uid = "soc_legacy_example_com_123"
+	const old = `{"id":"req_0123456789abcdef","ts":1,"status":502,"account_uid":"soc_legacy_example_com_123","account_label":"legacy@example.com","error_message":"old-private-text"}`
+	current, err := json.Marshal(Entry{ID: "req_1123456789abcdef", Timestamp: 2, Status: 200, Version: archiveVersion, AccountRef: refs.Ref(uid)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const future = `{"id":"req_2123456789abcdef","ts":3,"version":999}`
+	mixed := old + "\n" + string(current) + "\n"
+	if err := os.WriteFile(path, []byte(mixed+future+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := NewWithOptions(dir, false, Options{AccountRefs: refs})
+	defer rec.Close()
+	if err := rec.MigrateArchive(); err == nil {
+		t.Fatal("mixed archive with a future record must report a migration failure")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != mixed+future+"\n" {
+		t.Fatalf("failed migration changed source: %v", err)
+	}
+	if n := rec.LoadFromArchive(); n != 2 {
+		t.Fatalf("restored %d entries", n)
+	}
+	if entries := rec.Recent(2); entries[0].Timestamp != 2 || entries[1].AccountRef != refs.Ref(uid) {
+		t.Fatalf("compatibility read lost order or association: %+v", entries)
+	}
+	if err := os.WriteFile(path, []byte(mixed+"invalid json\n"+strings.Repeat("z", maxArchiveLineBytes+1)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.MigrateArchive(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{uid, "legacy@example.com", "old-private-text", "invalid json", strings.Repeat("z", 200)} {
+		if strings.Contains(string(raw), private) {
+			t.Errorf("migrated archive includes private or invalid data: %q", private)
+		}
+	}
+	if strings.Count(string(raw), refs.Ref(uid)) != 2 || strings.Count(string(raw), "\n") != 2 {
+		t.Fatalf("migration lost metadata: %s", raw)
+	}
+	if err := rec.MigrateArchive(); err != nil {
+		t.Fatal(err)
+	}
+	rec.SetArchive(true)
+	if err := rec.MigrateArchive(); err == nil {
+		t.Fatal("migration must finish before the writer starts")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"awsquick2api/internal/reqlog"
 	"awsquick2api/internal/safefile"
 )
 
@@ -26,6 +27,11 @@ type credentialFile struct {
 // is deleted instead of overwriting the encrypted credential. Any other plaintext file is
 // sealed, and the plaintext source is deleted once the encrypted file is safely on disk.
 func LoadDir(authDir string, vault *Vault) ([]*Account, error) {
+	return LoadDirWithAccountRefs(authDir, vault, nil)
+}
+
+// LoadDirWithAccountRefs includes opaque references in credential diagnostics.
+func LoadDirWithAccountRefs(authDir string, vault *Vault, refs *reqlog.AccountRefs) ([]*Account, error) {
 	if vault == nil {
 		return nil, fmt.Errorf("vault is required to load credentials")
 	}
@@ -44,7 +50,7 @@ func LoadDir(authDir string, vault *Vault) ([]*Account, error) {
 		fullPath := filepath.Join(authDir, ent.Name())
 		raw, err := os.ReadFile(fullPath)
 		if err != nil {
-			log.Printf("WARN: [auth] skip %s: %v", ent.Name(), err)
+			log.Printf("WARN: [auth] credential read failed")
 			continue
 		}
 		cf := credentialFile{name: ent.Name(), path: fullPath, raw: raw}
@@ -64,7 +70,7 @@ func LoadDir(authDir string, vault *Vault) ([]*Account, error) {
 		fileUID := strings.TrimSuffix(cf.name, filepath.Ext(cf.name))
 		acct, oerr := vault.OpenAccount(fileUID, cf.raw)
 		if oerr != nil {
-			log.Printf("WARN: [auth] skip %s: %v", cf.name, oerr)
+			log.Printf("WARN: [auth] credential open failed account_ref=%s", refs.Ref(fileUID))
 			continue
 		}
 		if acct.UID == "" {
@@ -97,16 +103,16 @@ func LoadDir(authDir string, vault *Vault) ([]*Account, error) {
 		}
 		if seen[plain.UID] {
 			// An encrypted credential for this account is already loaded and authoritative.
-			removePlaintextCredential(authDir, cf.path, plain.UID, "superseded by encrypted credential")
+			removePlaintextCredential(authDir, cf.path, plain.UID, refs.Ref(plain.UID), "superseded by encrypted credential")
 			continue
 		}
 		acct := &plain
 		normalizeLoadedAccount(acct)
 		if serr := SaveAccount(authDir, vault, acct); serr != nil {
-			log.Printf("WARN: [auth] encrypt credential %s failed: %v", acct.UID, serr)
+			log.Printf("WARN: [auth] credential encryption or write failed account_ref=%s", refs.Ref(acct.UID))
 		} else {
-			log.Printf("[auth] sealed credential %s with AES-256-GCM", acct.UID)
-			removePlaintextCredential(authDir, cf.path, acct.UID, "sealed")
+			log.Printf("[auth] sealed credential account_ref=%s with AES-256-GCM", refs.Ref(acct.UID))
+			removePlaintextCredential(authDir, cf.path, acct.UID, refs.Ref(acct.UID), "sealed")
 			seen[acct.UID] = true
 		}
 		if !loaded[acct.UID] {
@@ -132,7 +138,7 @@ func normalizeLoadedAccount(acct *Account) {
 // removePlaintextCredential deletes a legacy plaintext credential file unless it is the file
 // that now holds the sealed credential (same name, or the same file on a case-insensitive
 // filesystem).
-func removePlaintextCredential(authDir, path, uid, why string) {
+func removePlaintextCredential(authDir, path, uid, ref, why string) {
 	sealedPath := filepath.Join(authDir, uid+".json")
 	if path == sealedPath {
 		return
@@ -145,10 +151,10 @@ func removePlaintextCredential(authDir, path, uid, why string) {
 		return
 	}
 	if err := os.Remove(path); err != nil {
-		log.Printf("WARN: [auth] could not remove plaintext credential %s (%s): %v", filepath.Base(path), why, err)
+		log.Printf("WARN: [auth] could not remove plaintext credential account_ref=%s (%s)", ref, why)
 		return
 	}
-	log.Printf("[auth] removed plaintext credential %s (%s)", filepath.Base(path), why)
+	log.Printf("[auth] removed plaintext credential account_ref=%s (%s)", ref, why)
 }
 
 // SaveAccount encrypts acct with vault and atomically writes it to authDir/<uid>.json (0600).

@@ -40,6 +40,7 @@ type Config struct {
 	Upstream            UpstreamClient
 	Vault               *auth.Vault
 	AuthDir             string
+	AccountRefs         *reqlog.AccountRefs
 	QuotaEnabled        bool
 	QuotaInterval       time.Duration
 	TokenRefreshEnabled bool
@@ -152,6 +153,15 @@ func (s *Scheduler) RefreshOneToken(ctx context.Context, uid string) error {
 }
 
 func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccessToken string) error {
+	return s.refreshTokenIfStale(ctx, uid, staleAccessToken, nil)
+}
+
+// RefreshLeaseTokenIfStale refreshes credentials only for the entry acquired by the request.
+func (s *Scheduler) RefreshLeaseTokenIfStale(ctx context.Context, lease *pool.Lease, staleAccessToken string) error {
+	return s.refreshTokenIfStale(ctx, lease.UID(), staleAccessToken, lease)
+}
+
+func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessToken string, lease *pool.Lease) error {
 	s.mu.RLock()
 	p := s.cfg.Pool
 	up := s.cfg.Upstream
@@ -168,12 +178,27 @@ func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccess
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := store.FlushPending(uid); err != nil {
-			return err
+		var flushErr error
+		if lease == nil {
+			_, flushErr = store.FlushPending(uid)
+		} else {
+			_, flushErr = store.FlushPendingForLease(lease)
 		}
-		acct, version := p.CredentialSnapshot(uid)
-		if acct == nil {
-			return fmt.Errorf("account %q not found", uid)
+		if flushErr != nil {
+			return flushErr
+		}
+		var acct *auth.Account
+		var version uint64
+		if lease != nil {
+			acct, version = p.CredentialSnapshotForLease(lease)
+			if acct == nil {
+				return nil
+			}
+		} else {
+			acct, version = p.CredentialSnapshot(uid)
+			if acct == nil {
+				return fmt.Errorf("account %q not found", uid)
+			}
 		}
 		if staleAccessToken != "" && acct.AccessToken != staleAccessToken {
 			return nil
@@ -186,7 +211,7 @@ func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccess
 		if err != nil {
 			var se *auth.StepError
 			if errors.As(err, &se) && se.Expired {
-				store.DisableExpired(uid, version, "token_expired: "+reqlog.ScrubCredentials(se.Message))
+				store.DisableExpired(uid, version, "token_expired")
 			}
 			if _, currentVersion := p.CredentialSnapshot(uid); currentVersion != version {
 				return nil
@@ -208,10 +233,10 @@ func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccess
 		}
 		s.retryMu.Unlock()
 
-		log.Printf("[scheduler] refreshed token acct=%s provider=%s next_exp=%s",
-			uid, saved.Provider, time.UnixMilli(saved.ExpiresAt).Format(time.RFC3339))
+		log.Printf("[scheduler] refreshed token account_ref=%s provider=%s next_exp=%s",
+			s.cfg.AccountRefs.Ref(uid), auth.NormalizeProvider(saved.Provider), time.UnixMilli(saved.ExpiresAt).Format(time.RFC3339))
 		if persistErr != nil {
-			log.Printf("WARN: [scheduler] account %s will retry credential write: %s", uid, reqlog.ScrubCredentials(persistErr.Error()))
+			log.Printf("WARN: [scheduler] credential write failed and will retry account_ref=%s", s.cfg.AccountRefs.Ref(uid))
 		}
 		return persistErr
 	})
@@ -223,7 +248,7 @@ func (s *Scheduler) flushPendingCredentials(ctx context.Context, store pool.Cred
 			return
 		}
 		if _, err := store.FlushPending(uid); err != nil {
-			log.Printf("WARN: [scheduler] retry credential write for %s: %s", uid, reqlog.ScrubCredentials(err.Error()))
+			log.Printf("WARN: [scheduler] credential write retry failed account_ref=%s", s.cfg.AccountRefs.Ref(uid))
 		}
 	}
 }
@@ -262,8 +287,8 @@ func (s *Scheduler) RefreshExpiringTokens(ctx context.Context) {
 				s.retryAt[acct.UID] = time.Now().Add(delay)
 				delete(s.unknownExpAt, acct.UID)
 				s.retryMu.Unlock()
-				log.Printf("WARN: [scheduler] proactive refresh %s failed (retry in %s): %s",
-					acct.UID, delay, reqlog.ScrubCredentials(err.Error()))
+				log.Printf("WARN: [scheduler] proactive refresh failed account_ref=%s reason=%s (retry in %s)",
+					s.cfg.AccountRefs.Ref(acct.UID), maintenanceErrorCode(err), delay)
 			}
 		}(a)
 	}
@@ -317,32 +342,32 @@ func (s *Scheduler) RefreshOneQuota(ctx context.Context, uid string) (pool.Quota
 		return pool.QuotaInfo{}, fmt.Errorf("scheduler not initialized")
 	}
 
-	acct := p.AuthByUID(uid)
+	acct, revision := p.CredentialSnapshot(uid)
 	if acct == nil {
 		return pool.QuotaInfo{}, fmt.Errorf("account %q not found", uid)
 	}
 	if acct.NeedsRefresh(time.Now(), 2*time.Minute) {
 		_ = s.RefreshOneTokenIfStale(ctx, uid, acct.AccessToken)
-		if refreshed := p.AuthByUID(uid); refreshed != nil {
-			acct = refreshed
+		acct, revision = p.CredentialSnapshot(uid)
+		if acct == nil {
+			return pool.QuotaInfo{}, fmt.Errorf("account %q not found", uid)
 		}
 	}
 	q, err := up.GetQuota(ctx, acct)
 	if err != nil {
 		// Transient failure: keep the cached quota instead of zeroing it and only
-		// record the (credential-scrubbed) reason.
-		p.MarkQuotaError(uid, err.Error())
+		// record a local reason code.
+		p.MarkQuotaErrorForCredential(uid, revision)
 		cached, _ := p.QuotaOf(uid)
 		return cached, err
 	}
-	q.UnavailableReason = reqlog.ScrubCredentials(q.UnavailableReason)
 	if adv, aerr := up.CheckAdvanced(ctx, acct); aerr == nil {
 		q.AdvancedEnabled = adv
 		q.AdvancedKnown = true
 	}
 	// On CheckAdvanced failure q.AdvancedKnown stays as GetQuota reported it, so the
 	// pool keeps its last authoritative AdvancedEnabled value.
-	p.UpdateQuota(uid, q)
+	p.UpdateQuotaForCredential(uid, revision, q)
 	_ = p.Flush()
 	stored, ok := p.QuotaOf(uid)
 	if !ok {
@@ -377,7 +402,7 @@ func (s *Scheduler) RefreshAllQuotas(ctx context.Context) int {
 			actx, cancel := context.WithTimeout(ctx, perAccountTimeout)
 			defer cancel()
 			if _, err := s.RefreshOneQuota(actx, uid); err != nil {
-				log.Printf("WARN: [scheduler] quota refresh %s: %s", uid, reqlog.ScrubCredentials(err.Error()))
+				log.Printf("WARN: [scheduler] quota refresh failed account_ref=%s reason=%s", s.cfg.AccountRefs.Ref(uid), maintenanceErrorCode(err))
 			} else {
 				okCount.Add(1)
 			}
@@ -386,6 +411,20 @@ func (s *Scheduler) RefreshAllQuotas(ctx context.Context) int {
 	wg.Wait()
 	_ = p.Flush()
 	return int(okCount.Load())
+}
+
+func maintenanceErrorCode(err error) string {
+	var step *auth.StepError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &step) && step.Expired:
+		return "token_expired"
+	default:
+		return "upstream_or_local_failure"
+	}
 }
 
 // acquireSlot takes a semaphore slot, returning false as soon as ctx is done

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +45,13 @@ func sendAIDPFrame(conn *websocket.Conn, mu *sync.Mutex, env map[string]any) {
 // newMockQuick starts a fake OIDC + Quick data-plane server. Handshakes presenting
 // rejectToken get HTTP 401; all other handshakes are served by reply.
 func newMockQuick(t *testing.T, rejectToken string, reply mockReply) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	return newMockQuickWithConn(t, rejectToken, func(_ *websocket.Conn, send func(map[string]any), prompt string) {
+		reply(send, prompt)
+	})
+}
+
+func newMockQuickWithConn(t *testing.T, rejectToken string, reply func(*websocket.Conn, func(map[string]any), string)) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var handshakes atomic.Int32
@@ -90,7 +99,7 @@ func newMockQuick(t *testing.T, rejectToken string, reply mockReply) (*httptest.
 				}
 				p, _ := msg["payload"].(map[string]any)
 				txt, _ := p["text"].(string)
-				reply(func(env map[string]any) { sendAIDPFrame(conn, &wmu, env) }, txt)
+				reply(conn, func(env map[string]any) { sendAIDPFrame(conn, &wmu, env) }, txt)
 				return
 			}
 		}
@@ -166,6 +175,147 @@ func postJSON(h http.Handler, path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
+}
+
+func TestOldRequestCannotSettleReaddedAccount(t *testing.T) {
+	protocols := []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"old request"}]}`},
+		{"/v1/messages", `{"model":"amazon-smart","max_tokens":64,"messages":[{"role":"user","content":"old request"}]}`},
+		{"/v1/responses", `{"model":"amazon-smart","input":"old request"}`},
+	}
+	for _, protocol := range protocols {
+		for _, outcome := range []struct {
+			name, errorCode string
+			status          int
+		}{
+			{"success", "", http.StatusOK},
+			{"soft failure", "InternalServerError", http.StatusBadGateway},
+			{"rate limit", "ThrottlingException", http.StatusTooManyRequests},
+		} {
+			t.Run(protocol.path+"/"+outcome.name, func(t *testing.T) {
+				started, finish := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(finish) })
+				mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+					close(started)
+					<-finish
+					if outcome.errorCode == "" {
+						send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "old reply"}})
+						completeTurn(send)
+						return
+					}
+					send(map[string]any{"type": "error", "payload": map[string]any{"code": outcome.errorCode, "message": "old upstream failure"}})
+				})
+				defer unblock()
+				g := newTestGateway(t, mock.URL, "test_token", 1, nil)
+				const uid = "soc_u1_example_com_abcd"
+				old := g.pool.AuthByUID(uid)
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- postJSON(g.h, protocol.path, protocol.body) }()
+				select {
+				case <-started:
+				case w := <-done:
+					t.Fatalf("request finished before reaching upstream: %d %s", w.Code, w.Body.String())
+				case <-time.After(5 * time.Second):
+					t.Fatal("request did not reach upstream")
+				}
+
+				g.pool.Remove(uid)
+				g.pool.AddOrUpdate(old)
+				current, err := g.pool.AcquireWith(t.Context(), pool.AcquireOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer current.Release()
+				g.pool.MarkSuccess(uid, 37)
+				firstCooldown := g.pool.MarkSoftFailure(uid, "replacement failure")
+				before := g.pool.Snapshot()[0]
+				unblock()
+				select {
+				case w := <-done:
+					if w.Code != outcome.status {
+						t.Fatalf("old response status = %d, want %d: %s", w.Code, outcome.status, w.Body.String())
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("old request did not finish")
+				}
+				after := g.pool.Snapshot()[0]
+				if after.TotalReqs != before.TotalReqs || after.TotalTokens != before.TotalTokens ||
+					after.CooldownUntil != before.CooldownUntil || after.CooldownReason != before.CooldownReason {
+					t.Errorf("replacement before and after old completion: requests %d -> %d, tokens %d -> %d, cooldown %q/%d -> %q/%d",
+						before.TotalReqs, after.TotalReqs, before.TotalTokens, after.TotalTokens,
+						before.CooldownReason, before.CooldownUntil, after.CooldownReason, after.CooldownUntil)
+				}
+				if got := g.pool.MarkSoftFailure(uid, "second replacement failure"); got != 2*firstCooldown {
+					t.Errorf("second replacement cooldown = %s, want %s", got, 2*firstCooldown)
+				}
+				if after.InFlight != 1 {
+					t.Errorf("replacement in-flight = %d, want 1", after.InFlight)
+				}
+			})
+		}
+	}
+}
+
+func TestOldUnauthorizedRequestCannotRefreshOrRetryOnReaddedAccount(t *testing.T) {
+	for _, replacementToken := range []string{"old_token", "replacement_token"} {
+		t.Run(replacementToken, func(t *testing.T) {
+			started, finish := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(finish) })
+			var handshakes, refreshes atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case auth.DefaultWSPath:
+					if handshakes.Add(1) == 1 {
+						close(started)
+						<-finish
+					}
+					http.Error(w, "expired", http.StatusUnauthorized)
+				case "/token":
+					refreshes.Add(1)
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer mock.Close()
+			defer unblock()
+			g := newTestGateway(t, mock.URL, "old_token", 1, nil)
+			const uid = "soc_u1_example_com_abcd"
+			replacement := g.pool.AuthByUID(uid)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- postJSON(g.h, "/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"old request"}]}`)
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old request did not reach upstream")
+			}
+			g.pool.Remove(uid)
+			replacement.AccessToken = replacementToken
+			g.pool.AddOrUpdate(replacement)
+			current, err := g.pool.AcquireWith(t.Context(), pool.AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer current.Release()
+			unblock()
+			select {
+			case w := <-done:
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("old response = %d, want 401: %s", w.Code, w.Body.String())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("old request did not finish")
+			}
+			if handshakes.Load() != 1 || refreshes.Load() != 0 {
+				t.Fatalf("old request retried or refreshed after replacement: handshakes=%d refreshes=%d", handshakes.Load(), refreshes.Load())
+			}
+			if view := g.pool.Snapshot()[0]; !view.Healthy || view.InFlight != 1 {
+				t.Fatalf("old 401 affected replacement eligibility or in-flight: %+v", view)
+			}
+		})
+	}
 }
 
 // P0-2: a 401 refresh retry followed by an empty-reply retry used to exit the
@@ -263,6 +413,11 @@ func TestAccountHeaderIsOpaque(t *testing.T) {
 		completeTurn(send)
 	})
 	g := newTestGateway(t, mock.URL, "good_token", 2, nil)
+	refs, err := reqlog.OpenAccountRefs(filepath.Join(t.TempDir(), reqlog.AccountKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.h.cfg.AccountRefs = refs
 	for _, tc := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"hi"}]}`},
 		{"/v1/chat/completions", `{"model":"amazon-smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
@@ -275,7 +430,7 @@ func TestAccountHeaderIsOpaque(t *testing.T) {
 		if got == "" || len(got) != 12 || strings.Contains(got, "u1") || strings.Contains(got, "example") {
 			t.Fatalf("X-Quick-Account leaks or is malformed: %q", got)
 		}
-		if got != opaqueAccountID("soc_u1_example_com_abcd") {
+		if got != refs.ResponseID("soc_u1_example_com_abcd") {
 			t.Fatalf("X-Quick-Account = %q, want stable digest", got)
 		}
 	}
@@ -773,5 +928,81 @@ func TestResponsesEmptyArgumentsAndUnknownItemTypes(t *testing.T) {
 	}
 	if len(req.Messages) != 1 || req.Messages[0]["content"] != "actual prompt" {
 		t.Fatalf("unknown non-message items injected bogus messages: %#v", req.Messages)
+	}
+}
+
+func TestRequestArchiveOmitsAccountIdentityAndUpstreamText(t *testing.T) {
+	const privateText = "private-upstream-dialogue-marker"
+	cases := []struct {
+		path   string
+		body   string
+		event  string
+		status int
+		code   string
+	}{
+		{"/v1/chat/completions", `{"model":"unrecognized-model-marker","messages":[{"role":"user","content":"hi"}]}`, "error", 502, "upstream_error"},
+		{"/v1/messages", `{"model":"amazon-smart","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, "guardrail_blocked", 400, "content_filter"},
+		{"/v1/responses", `{"model":"amazon-smart","input":"hi","stream":true}`, "eventstream", 502, "upstream_error"},
+		{"/v1/chat/completions", `{"model":"amazon-smart","messages":[{"role":"user","content":"hi"}]}`, "close", 502, "upstream_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.event, func(t *testing.T) {
+			mock, _ := newMockQuickWithConn(t, "", func(conn *websocket.Conn, send func(map[string]any), _ string) {
+				message := privateText + " access_token=opaque-credential-marker"
+				switch tc.event {
+				case "eventstream":
+					_ = conn.WriteMessage(websocket.BinaryMessage, upstream.EventStreamEncode(map[string]string{
+						":message-type":   "exception",
+						":exception-type": "TestException",
+						":error-message":  message,
+					}, nil))
+				case "close":
+					_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, message), time.Now().Add(time.Second))
+				default:
+					send(map[string]any{"type": tc.event, "payload": map[string]any{"message": message}})
+				}
+			})
+			g := newTestGateway(t, mock.URL, "good_token", 1, nil)
+			dir := t.TempDir()
+			refs, err := reqlog.OpenAccountRefs(filepath.Join(dir, reqlog.AccountKeyFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := reqlog.NewWithOptions(dir, true, reqlog.Options{
+				AccountRefs: refs,
+				ModelID:     upstream.DefaultCatalog().LogModelID,
+			})
+			defer rec.Close()
+			g.h.cfg.ReqLog = rec
+			g.h.cfg.AccountRefs = refs
+			w := postJSON(g.h, tc.path, tc.body)
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), privateText) ||
+				strings.Contains(w.Body.String(), "opaque-credential-marker") {
+				t.Fatalf("client error contract: %d %s", w.Code, w.Body.String())
+			}
+			rec.Close()
+			paths, err := filepath.Glob(filepath.Join(dir, "requests-*.jsonl"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("archive files: %v (%v)", paths, err)
+			}
+			archived, err := os.ReadFile(paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			recent, err := json.Marshal(rec.Recent(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for sink, raw := range map[string][]byte{"archive": archived, "recent": recent} {
+				for _, value := range []string{"soc_u1_example_com_abcd", "u1@example.com", privateText, "opaque-credential-marker", "unrecognized-model-marker"} {
+					if strings.Contains(string(raw), value) {
+						t.Errorf("%s contains %q", sink, value)
+					}
+				}
+				if !strings.Contains(string(raw), tc.code) || !strings.Contains(string(raw), refs.Ref("soc_u1_example_com_abcd")) {
+					t.Errorf("%s lost the error code or account reference: %s", sink, raw)
+				}
+			}
+		})
 	}
 }

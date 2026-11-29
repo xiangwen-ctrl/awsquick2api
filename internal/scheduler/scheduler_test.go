@@ -1,8 +1,11 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +14,7 @@ import (
 
 	"awsquick2api/internal/auth"
 	"awsquick2api/internal/pool"
+	"awsquick2api/internal/reqlog"
 )
 
 // credURL builds a URL with embedded basic-auth credentials at runtime.
@@ -112,7 +116,7 @@ func TestRefreshOneQuotaKeepsCachedQuotaOnError(t *testing.T) {
 	if got.MonthlyLimit != 500 {
 		t.Fatalf("returned quota should be cached snapshot, got %+v", got)
 	}
-	if q.UnavailableReason == "" || strings.Contains(q.UnavailableReason, marker) {
+	if q.UnavailableReason != pool.QuotaRefreshFailed {
 		t.Fatalf("UnavailableReason not recorded/scrubbed: %q", q.UnavailableReason)
 	}
 
@@ -233,31 +237,44 @@ func TestRefreshFailureBacksOffAndExpiredDisablesScrubbed(t *testing.T) {
 	up.refreshFn = func(acct *auth.Account) (*auth.Account, error) {
 		return nil, &auth.StepError{Status: 400, Message: "invalid_grant at " + credURL(marker, "oidc.example.com"), Expired: true}
 	}
-	s, p := newTestScheduler(up, newAcct("a1", time.Now().Add(time.Minute).UnixMilli()))
-
+	const uid = "soc_private_oauth_example_com_abcd"
+	s, p := newTestScheduler(up, newAcct(uid, time.Now().Add(time.Minute).UnixMilli()))
+	refs, err := reqlog.OpenAccountRefs(filepath.Join(t.TempDir(), reqlog.AccountKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.AccountRefs = refs
+	var out bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	s.RefreshExpiringTokens(context.Background())
-	if up.refreshCount("a1") != 1 {
-		t.Fatalf("expected 1 refresh, got %d", up.refreshCount("a1"))
+	if strings.Contains(out.String(), marker) || strings.Contains(out.String(), "invalid_grant") || strings.Contains(out.String(), uid) ||
+		!strings.Contains(out.String(), refs.Ref(uid)) {
+		t.Fatalf("unsafe or missing refresh log: %q", out.String())
+	}
+	if up.refreshCount(uid) != 1 {
+		t.Fatalf("expected 1 refresh, got %d", up.refreshCount(uid))
 	}
 	views := p.Snapshot()
 	if len(views) != 1 || !views[0].Disabled {
 		t.Fatalf("expected disabled account, got %+v", views)
 	}
-	if !strings.HasPrefix(views[0].DisabledReason, "token_expired") || strings.Contains(views[0].DisabledReason, marker) {
+	if views[0].DisabledReason != "token_expired" {
 		t.Fatalf("DisabledReason not scrubbed: %q", views[0].DisabledReason)
 	}
 	s.retryMu.Lock()
-	_, backoff := s.retryAt["a1"]
+	_, backoff := s.retryAt[uid]
 	s.retryMu.Unlock()
 	if !backoff {
 		t.Fatal("expected retry backoff recorded")
 	}
 
 	// Within the backoff window the account is not retried.
-	p.Revive("a1")
+	p.Revive(uid)
 	s.RefreshExpiringTokens(context.Background())
-	if up.refreshCount("a1") != 1 {
-		t.Fatalf("expected no retry during backoff, got %d", up.refreshCount("a1"))
+	if up.refreshCount(uid) != 1 {
+		t.Fatalf("expected no retry during backoff, got %d", up.refreshCount(uid))
 	}
 }
 
@@ -360,5 +377,98 @@ func TestUnknownExpiryTransientFailureUsesShortBackoff(t *testing.T) {
 	s.retryMu.Unlock()
 	if !hasUnknownWindow {
 		t.Fatal("successful unknown-expiry refresh must record unknownExpAt throttle")
+	}
+}
+
+func TestStaleQuotaRefreshDoesNotChangeReaddedAccount(t *testing.T) {
+	const uid = "soc_readded_example_com_a1"
+	for _, failed := range []bool{false, true} {
+		name := "success"
+		if failed {
+			name = "failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			up := &fakeUpstream{quotaFn: func(*auth.Account) (pool.QuotaInfo, error) {
+				close(started)
+				<-release
+				if failed {
+					return pool.QuotaInfo{}, errors.New("old private upstream error")
+				}
+				return pool.QuotaInfo{Known: true, MonthlyLimit: 100}, nil
+			}}
+			old := newAcct(uid, time.Now().Add(time.Hour).UnixMilli())
+			s, p := newTestScheduler(up, old)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = s.RefreshOneQuota(context.Background(), uid)
+			}()
+			<-started
+			p.Remove(uid)
+			readded := old.Clone()
+			readded.AccessToken = "new-account-token"
+			p.AddOrUpdate(readded)
+			p.UpdateQuota(uid, pool.QuotaInfo{Known: true, MonthlyLimit: 200})
+			close(release)
+			<-done
+			if q := quotaOf(t, p, uid); q.MonthlyLimit != 200 || q.UnavailableReason != "" {
+				t.Fatalf("old refresh changed newly added account: %+v", q)
+			}
+		})
+	}
+}
+
+func TestOldLeaseRefreshResultCannotChangeReaddedAccount(t *testing.T) {
+	const uid = "soc_readded_example_com_a1"
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "rotation"},
+		{name: "expired", err: &auth.StepError{Expired: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, finish := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(finish) })
+			defer unblock()
+			up := &fakeUpstream{refreshFn: func(a *auth.Account) (*auth.Account, error) {
+				close(started)
+				<-finish
+				rotated := a.Clone()
+				rotated.AccessToken = "old rotation"
+				return rotated, tc.err
+			}}
+			original := newAcct(uid, time.Now().Add(time.Hour).UnixMilli())
+			s, p := newTestScheduler(up, original)
+			lease, err := p.AcquireWith(t.Context(), pool.AcquireOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
+			done := make(chan error, 1)
+			go func() { done <- s.RefreshLeaseTokenIfStale(t.Context(), lease, original.AccessToken) }()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old refresh did not reach upstream")
+			}
+			p.Remove(uid)
+			replacement := original.Clone()
+			replacement.AccessToken = "replacement token"
+			p.AddOrUpdate(replacement)
+			unblock()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("old refresh returned an error after replacement: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("old refresh did not finish")
+			}
+			if !p.IsEligible(uid) || p.AuthByUID(uid).AccessToken != replacement.AccessToken {
+				t.Fatal("old refresh disabled the replacement or changed its credentials")
+			}
+		})
 	}
 }
