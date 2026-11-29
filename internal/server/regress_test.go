@@ -173,7 +173,7 @@ func postJSON(h http.Handler, path, body string) *httptest.ResponseRecorder {
 	req.Header.Set("Authorization", "Bearer qk_test_key")
 	req.Header.Set("x-api-key", "qk_test_key")
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	h.ServeHTTP(deadlineRecorder{w}, req)
 	return w
 }
 

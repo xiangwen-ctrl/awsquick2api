@@ -55,10 +55,11 @@ type Config struct {
 
 // Handler is the root HTTP router for awsquick2api.
 type Handler struct {
-	cfg           Config
-	mux           *http.ServeMux
-	payloadBudget *semaphore.Weighted
-	health        *UpstreamHealthTracker
+	cfg                  Config
+	mux                  *http.ServeMux
+	payloadBudget        *semaphore.Weighted
+	health               *UpstreamHealthTracker
+	sseKeepaliveInterval time.Duration
 }
 
 func NewHandler(cfg Config) *Handler {
@@ -76,10 +77,11 @@ func NewHandler(cfg Config) *Handler {
 		cfg.Version = "dev"
 	}
 	h := &Handler{
-		cfg:           cfg,
-		mux:           http.NewServeMux(),
-		payloadBudget: semaphore.NewWeighted(cfg.MaxInflightPayloadBytes),
-		health:        NewUpstreamHealthTracker(),
+		cfg:                  cfg,
+		mux:                  http.NewServeMux(),
+		payloadBudget:        semaphore.NewWeighted(cfg.MaxInflightPayloadBytes),
+		health:               NewUpstreamHealthTracker(),
+		sseKeepaliveInterval: sseKeepaliveInterval,
 	}
 
 	// OpenAI Chat Completions & Models
@@ -809,8 +811,25 @@ func (h *Handler) runChatTurn(
 					<-timerExited
 				}
 
+				hasOutput := strings.TrimSpace(res.Text) != "" || len(res.ToolCalls) > 0
+				if cerr == nil && hasOutput {
+					countRequest = true
+					if ctx.Err() == nil && req.Stream && !wasCommitted && onStartStream != nil {
+						streamMu.Lock()
+						commitStreamLocked()
+						streamMu.Unlock()
+					}
+				}
+
+				// A downstream write can cancel the context even on the last event
+				// of an otherwise successful upstream turn.
+				if ctx.Err() != nil {
+					recordResult(acct, 499, "client_canceled", nil)
+					return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}, false
+				}
+
 				// Check for empty output (no text and no tool calls) before committing.
-				if cerr == nil && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+				if cerr == nil && !hasOutput {
 					if snap.EmptyRetryEnabled && !wasCommitted && !emptyRetried {
 						emptyRetried = true
 						log.Printf("[server] empty reply from account_ref=%s; retrying once", h.cfg.AccountRefs.Ref(acct.UID))
@@ -825,15 +844,9 @@ func (h *Handler) runChatTurn(
 				}
 
 				if cerr == nil {
-					countRequest = true
 					lease.MarkSuccess(res.Usage.TotalTokens)
 					if h.cfg.Session != nil && sessKey != "" {
 						h.cfg.Session.Bind(sessKey, acct.UID, req.ConversationID)
-					}
-					if req.Stream && !wasCommitted && onStartStream != nil {
-						streamMu.Lock()
-						commitStreamLocked()
-						streamMu.Unlock()
 					}
 					resOut := &turnOutcome{
 						ReqID:        reqID,
@@ -846,12 +859,6 @@ func (h *Handler) runChatTurn(
 					}
 					recordResult(acct, http.StatusOK, "", resOut)
 					return resOut, nil, false
-				}
-
-				// Client disconnect / cancel.
-				if ctx.Err() != nil {
-					recordResult(acct, 499, "client_canceled", nil)
-					return nil, &upstream.UpstreamError{StatusCode: 499, Code: "client_canceled", Message: "client canceled"}, false
 				}
 
 				var uerr *upstream.UpstreamError

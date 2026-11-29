@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"awsquick2api/internal/auth"
@@ -14,10 +13,7 @@ import (
 	"awsquick2api/internal/upstream"
 )
 
-const (
-	imageTokenEstimate    = 1600
-	anthropicPingInterval = 15 * time.Second
-)
+const imageTokenEstimate = 1600
 
 func (h *Handler) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
 	raw, ok := h.readBodyLimited(w, r, writeAnthropicError)
@@ -140,7 +136,12 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	flusher, _ := w.(http.Flusher)
+	stream, err := newSSEWriter(r.Context(), w)
+	if err != nil {
+		writeAnthropicError(w, http.StatusInternalServerError, "api_error", "streaming writes are unavailable")
+		return
+	}
+	defer stream.close()
 	var (
 		writeMu   sync.Mutex
 		started   bool
@@ -160,10 +161,7 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		stream.printf("event: %s\ndata: %s\n\n", eventName, b)
 	}
 
 	closeOpenBlock := func() {
@@ -191,7 +189,6 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
 		writeMu.Unlock()
 
 		writeEvent("message_start", map[string]any{
@@ -211,7 +208,7 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			},
 		})
 
-		pinger = startSSEKeepalive(r.Context(), anthropicPingInterval, func() {
+		pinger = startSSEKeepalive(stream.ctx, h.sseKeepaliveInterval, func() {
 			writeEvent("ping", map[string]any{"type": "ping"})
 		})
 	}
@@ -264,7 +261,7 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	out, ue := h.runChatTurn(r.Context(), r, "/v1/messages", reqModel, upReq, onStart, onEvent)
+	out, ue := h.runChatTurn(stream.ctx, r, "/v1/messages", reqModel, upReq, onStart, onEvent)
 	stopPing()
 	if ue != nil {
 		if ue.StatusCode == 499 {

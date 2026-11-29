@@ -61,7 +61,7 @@ func (p quotaProtocol) request(ctx context.Context, key, prompt string, stream b
 
 func quotaRequest(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
+	h.ServeHTTP(deadlineRecorder{w}, r)
 	return w
 }
 

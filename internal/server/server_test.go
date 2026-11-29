@@ -176,7 +176,7 @@ func TestServerThreeProtocolsAndRetryRotation(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(anthBody))
 	req.Header.Set("x-api-key", "qk_test_key")
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	h.ServeHTTP(deadlineRecorder{w}, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Anthropic stream failed: %d %s", w.Code, w.Body.String())
 	}
@@ -199,7 +199,7 @@ func TestServerThreeProtocolsAndRetryRotation(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(respBody))
 	req.Header.Set("Authorization", "Bearer qk_test_key")
 	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	h.ServeHTTP(deadlineRecorder{w}, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "response.output_text.delta") || !strings.Contains(w.Body.String(), "response.completed") {
 		t.Fatalf("Responses stream failed: %d %s", w.Code, w.Body.String())
 	}

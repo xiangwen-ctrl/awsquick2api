@@ -223,7 +223,12 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Streaming SSE mode.
-	flusher, _ := w.(http.Flusher)
+	stream, err := newSSEWriter(r.Context(), w)
+	if err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "sse_unavailable", "streaming writes are unavailable")
+		return
+	}
+	defer stream.close()
 	var (
 		writeMu   sync.Mutex
 		started   bool
@@ -238,10 +243,7 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		stream.printf("data: %s\n\n", b)
 	}
 	baseChunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
@@ -271,17 +273,13 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
 		writeMu.Unlock()
 
 		writeSSEChunk(baseChunk(map[string]any{"role": "assistant"}, nil))
-		keepalive = startSSEKeepalive(r.Context(), sseKeepaliveInterval, func() {
+		keepalive = startSSEKeepalive(stream.ctx, h.sseKeepaliveInterval, func() {
 			writeMu.Lock()
 			defer writeMu.Unlock()
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			if flusher != nil {
-				flusher.Flush()
-			}
+			stream.printf(": keepalive\n\n")
 		})
 	}
 
@@ -294,7 +292,7 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	out, ue := h.runChatTurn(r.Context(), r, "/v1/chat/completions", reqModel, upReq, onStart, onEvent)
+	out, ue := h.runChatTurn(stream.ctx, r, "/v1/chat/completions", reqModel, upReq, onStart, onEvent)
 	keepalive.Stop()
 	if ue != nil {
 		if ue.StatusCode == 499 {
@@ -315,10 +313,7 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 		writeMu.Lock()
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
+		stream.printf("data: [DONE]\n\n")
 		writeMu.Unlock()
 		return
 	}
@@ -366,10 +361,7 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeMu.Lock()
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	if flusher != nil {
-		flusher.Flush()
-	}
+	stream.printf("data: [DONE]\n\n")
 	writeMu.Unlock()
 }
 
