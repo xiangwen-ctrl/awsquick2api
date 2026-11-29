@@ -810,7 +810,7 @@ func (h *Handler) runChatTurn(
 				}
 
 				// Check for empty output (no text and no tool calls) before committing.
-				if cerr == nil && !res.OutputLimitReached && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
+				if cerr == nil && strings.TrimSpace(res.Text) == "" && len(res.ToolCalls) == 0 {
 					if snap.EmptyRetryEnabled && !wasCommitted && !emptyRetried {
 						emptyRetried = true
 						log.Printf("[server] empty reply from account_ref=%s; retrying once", h.cfg.AccountRefs.Ref(acct.UID))

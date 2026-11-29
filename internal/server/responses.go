@@ -322,14 +322,10 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		sendEvent("response.output_item.done", map[string]any{"output_index": idx, "item": item})
 	}
 
-	status := "completed"
-	if out.Result.OutputLimitReached {
-		status = "incomplete"
-	}
 	result := out.Result
 	result.Text = streamedText.String()
-	sendEvent("response."+status, map[string]any{
-		"response": buildResponsesObject(respID, created, reqModel, status, result, toolSpecs, output),
+	sendEvent("response.completed", map[string]any{
+		"response": buildResponsesObject(respID, created, reqModel, "completed", result, toolSpecs, output),
 	})
 }
 
@@ -340,11 +336,6 @@ func newItemID(prefix string) string {
 func buildResponsesObject(respID string, created int64, model, status string, res upstream.ChatResult, toolSpecs map[string]responseToolSpec, output []map[string]any) map[string]any {
 	if output == nil {
 		output = responsesOutput(res, toolSpecs)
-	}
-	details := any(nil)
-	if res.OutputLimitReached {
-		status = "incomplete"
-		details = map[string]any{"reason": "max_output_tokens"}
 	}
 	total := res.Usage.TotalTokens
 	if total == 0 {
@@ -358,7 +349,7 @@ func buildResponsesObject(respID string, created int64, model, status string, re
 	}
 	return map[string]any{
 		"id": respID, "object": "response", "created_at": created, "status": status,
-		"model": model, "output": output, "output_text": res.Text, "usage": usage, "incomplete_details": details,
+		"model": model, "output": output, "output_text": res.Text, "usage": usage, "incomplete_details": nil,
 	}
 }
 

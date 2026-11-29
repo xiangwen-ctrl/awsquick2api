@@ -252,10 +252,6 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 			return res, werr
 		}
 
-		if req.MaxOutputTokens > 0 && res.Usage.OutputTokensKnown && res.Usage.CompletionTokens > req.MaxOutputTokens {
-			res.OutputLimitReached = true
-		}
-
 		rsnGuard.Finish()
 		textGuard.Finish()
 
@@ -303,7 +299,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 
 		res.Text = finalText
 		res.ToolCalls = calls
-		if reuse && composed.ExactHistory && !outputRedacted && !res.OutputLimitReached && (strings.TrimSpace(finalText) != "" || len(calls) > 0) {
+		if reuse && composed.ExactHistory && !outputRedacted && (strings.TrimSpace(finalText) != "" || len(calls) > 0) {
 			keys := append(pt.keys, assistantReplyKey(res))
 			c.Threads.Commit(threadID, acctKey, threadSession, composed.CustomDigest, keys)
 		} else if thread != nil {

@@ -290,9 +290,6 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	closeOpenBlock()
 
 	stopReason := "end_turn"
-	if out.Result.OutputLimitReached {
-		stopReason = "max_tokens"
-	}
 	if len(out.Result.ToolCalls) > 0 {
 		stopReason = "tool_use"
 		for _, tc := range out.Result.ToolCalls {
@@ -357,9 +354,6 @@ func writeAnthropicNonStream(w http.ResponseWriter, msgID, model string, res ups
 		})
 	}
 	stopReason := "end_turn"
-	if res.OutputLimitReached {
-		stopReason = "max_tokens"
-	}
 	if len(res.ToolCalls) > 0 {
 		stopReason = "tool_use"
 		for _, tc := range res.ToolCalls {

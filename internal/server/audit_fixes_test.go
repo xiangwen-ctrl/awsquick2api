@@ -98,12 +98,12 @@ func TestTurnCompletedRequiresMessageComplete(t *testing.T) {
 	}
 }
 
-func TestOutputLimitWireContracts(t *testing.T) {
+func TestOutputLimitFieldsPreserveCompletedTurns(t *testing.T) {
 	for _, tc := range []struct{ path, key, marker string }{
-		{"/v1/chat/completions", "max_completion_tokens", `"finish_reason":"length"`},
-		{"/v1/chat/completions", "max_tokens", `"finish_reason":"length"`},
-		{"/v1/messages", "max_tokens", `"stop_reason":"max_tokens"`},
-		{"/v1/responses", "max_output_tokens", `"reason":"max_output_tokens"`},
+		{"/v1/chat/completions", "max_completion_tokens", `"finish_reason":"stop"`},
+		{"/v1/chat/completions", "max_tokens", `"finish_reason":"stop"`},
+		{"/v1/messages", "max_tokens", `"stop_reason":"end_turn"`},
+		{"/v1/responses", "max_output_tokens", `"incomplete_details":null`},
 	} {
 		t.Run(tc.path+"/"+tc.key, func(t *testing.T) {
 			mock, hits := newMockQuick(t, "", func(send func(map[string]any), prompt string) {
@@ -135,7 +135,8 @@ func TestOutputLimitWireContracts(t *testing.T) {
 				{3, false, false, 200, "example generated output", true},
 				{3, true, false, 200, "example generated output", true},
 				{nil, false, false, 200, "example generated output", true},
-				{3, true, true, 200, "example generated output", true},
+				{1, false, true, 200, tc.marker, true},
+				{1, true, true, 200, tc.marker, true},
 				{1.5, false, false, 400, "must be a positive integer", false},
 			} {
 				prompt := "hello"
@@ -152,11 +153,16 @@ func TestOutputLimitWireContracts(t *testing.T) {
 				if w.Code != sample.status || !strings.Contains(got, sample.marker) {
 					t.Fatalf("limit=%v stream=%v missing=%v: want %d and marker %q, got %d %s", sample.limit, sample.stream, sample.missing, sample.status, sample.marker, w.Code, got)
 				}
-				if sample.wantContent && !strings.Contains(got, "example generated output") {
-					t.Fatalf("limit=%v stream=%v: expected generated output preserved, got %s", sample.limit, sample.stream, got)
+				if sample.wantContent {
+					if !strings.Contains(got, "example generated output") || !strings.Contains(got, tc.marker) {
+						t.Fatalf("limit=%v stream=%v: expected full generated output and normal completion, got %s", sample.limit, sample.stream, got)
+					}
+					if tc.path == "/v1/responses" && sample.stream && !strings.Contains(got, "event: response.completed\n") {
+						t.Fatalf("limit=%v: missing response.completed: %s", sample.limit, got)
+					}
 				}
 			}
-			if n := hits.Load(); n != 6 {
+			if n := hits.Load(); n != 7 {
 				t.Fatalf("expected one turn per valid request; got %d turns", n)
 			}
 		})

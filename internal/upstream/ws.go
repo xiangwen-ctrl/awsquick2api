@@ -45,13 +45,12 @@ var (
 
 // Usage holds token counts reported by Amazon Quick's turn_usage events.
 type Usage struct {
-	PromptTokens      int
-	CompletionTokens  int
-	OutputTokensKnown bool
-	TotalTokens       int
-	CacheReadTokens   int
-	CacheWriteTokens  int
-	ResolvedModel     string
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ResolvedModel    string
 }
 
 // ChatEvent is a single streamed event emitted during an upstream chat turn.
@@ -62,13 +61,12 @@ type ChatEvent struct {
 
 // ChatResult is the complete outcome of one Amazon Quick chat turn.
 type ChatResult struct {
-	Text               string
-	Reasoning          string
-	ToolCalls          []ToolCall
-	OutputLimitReached bool
-	Usage              Usage
-	ThreadReused       bool
-	ThreadID           string
+	Text         string
+	Reasoning    string
+	ToolCalls    []ToolCall
+	Usage        Usage
+	ThreadReused bool
+	ThreadID     string
 }
 
 type wsSession struct {
@@ -564,17 +562,16 @@ func (c *Client) executeWSTurn(
 	}()
 
 	var (
-		textBuf            strings.Builder
-		thoughtBuf         strings.Builder
-		usage              Usage
-		chunks             = map[string]*chunkAssembly{}
-		chunkBytes         int
-		seenTools          = map[string]bool{}
-		decoder            = NewWireDecoder(sess.Gateway)
-		idleDur            = time.Duration(cfg.IdleTimeoutSeconds) * time.Second
-		completeAt         time.Time
-		hasComplete        bool
-		invalidOutputUsage bool
+		textBuf     strings.Builder
+		thoughtBuf  strings.Builder
+		usage       Usage
+		chunks      = map[string]*chunkAssembly{}
+		chunkBytes  int
+		seenTools   = map[string]bool{}
+		decoder     = NewWireDecoder(sess.Gateway)
+		idleDur     = time.Duration(cfg.IdleTimeoutSeconds) * time.Second
+		completeAt  time.Time
+		hasComplete bool
 	)
 	// Preserve metering on errors without returning unvalidated model content.
 	defer func() {
@@ -710,10 +707,6 @@ func (c *Client) executeWSTurn(
 				n, ok := reportedTokenCount(raw)
 				if ok && n <= math.MaxInt32-usage.CompletionTokens {
 					usage.CompletionTokens += n
-					usage.OutputTokensKnown = !invalidOutputUsage
-				} else {
-					invalidOutputUsage = true
-					usage.OutputTokensKnown = false
 				}
 			}
 			usage.TotalTokens = usage.PromptTokens + min(usage.CompletionTokens, math.MaxInt-usage.PromptTokens)

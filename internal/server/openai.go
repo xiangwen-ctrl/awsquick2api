@@ -324,9 +324,6 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	finishReason := "stop"
-	if out.Result.OutputLimitReached {
-		finishReason = "length"
-	}
 	if len(out.Result.ToolCalls) > 0 {
 		if legacyFunctions {
 			tc := out.Result.ToolCalls[0]
@@ -389,12 +386,6 @@ func writeOpenAINonStreamResponse(w http.ResponseWriter, id string, created int6
 		msg["reasoning_content"] = res.Reasoning
 	}
 	finishReason := "stop"
-	if res.OutputLimitReached {
-		finishReason = "length"
-		if msg["content"] == nil {
-			msg["content"] = ""
-		}
-	}
 	if len(res.ToolCalls) > 0 {
 		if legacyFunctions {
 			tc := res.ToolCalls[0]

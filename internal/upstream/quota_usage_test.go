@@ -18,7 +18,7 @@ func TestChatErrorReturnsOnlyKnownUsage(t *testing.T) {
 		t.Fatalf("upstream failure exposed incomplete output or lost the error: result=%+v err=%v", res, err)
 	}
 	if usage := res.Usage; usage.PromptTokens != 7 || usage.CompletionTokens != 3 ||
-		usage.TotalTokens != 10 || usage.OutputTokensKnown {
+		usage.TotalTokens != 10 {
 		t.Fatalf("upstream failure lost known usage or included invalid counts: %+v", usage)
 	}
 }

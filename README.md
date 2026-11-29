@@ -227,7 +227,7 @@ curl http://127.0.0.1:8045/v1/chat/completions \
 | `amazon-auto` | `auto` | `auto`, `qw-auto`, `aws-quick/auto` | 由 Amazon Quick 自动选择档位 |
 | `amazon-advanced` | `advanced` | `advanced`, `qw-advanced`, `aws-quick/advanced` | 仅在池中至少有一个开通 Advanced 的账号时可见；否则请求返回 `400` |
 
-> 三个推理入口均校验输出上限（`max_tokens` / `max_completion_tokens` / `max_output_tokens`，允许省略或 `null`）。流式输出保持实时推送与 SSE 心跳保活；超过请求上限时会保留已生成内容并以各协议的长度截断状态结束。图片支持符合大小限制的 base64 PNG / JPEG / GIF / WebP（需开启附件且账号支持）。
+> 三个推理入口接受并校验 `max_tokens` / `max_completion_tokens` / `max_output_tokens`（允许省略或 `null`）。当前 Amazon Quick 接口没有已验证的逐请求输出 Token 硬上限，该值可用于子密钥的用量预估。流式和非流式响应都可能超过请求值。网关按上游实际完成状态结束响应，并以 Amazon Quick 报告的用量结算。图片支持符合大小限制的 base64 PNG / JPEG / GIF / WebP（需开启附件且账号支持）。
 
 ---
 
