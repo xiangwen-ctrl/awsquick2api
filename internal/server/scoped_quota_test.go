@@ -14,6 +14,7 @@ import (
 
 	"awsquick2api/internal/apikeys"
 	"awsquick2api/internal/config"
+	"awsquick2api/internal/session"
 )
 
 func scopedQuotaGateway(t *testing.T, url string, daily, tokens int64) (*testGateway, string) {
@@ -363,6 +364,13 @@ func TestScopedQuotaPartialOutputAcrossProtocols(t *testing.T) {
 					}
 				})
 				g, key := scopedQuotaGateway(t, mock.URL, 1, 100)
+				primary := g.pool.AllAccounts(false)[0]
+				backup := *primary
+				backup.UID = "backup"
+				g.pool.AddOrUpdate(&backup)
+				const conversation = "partial-output"
+				sessKey := session.DeriveKey(conversation, nil)
+				g.h.cfg.Session.Bind(sessKey, primary.UID, conversation)
 				done := make(chan struct{})
 				gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(done)
@@ -373,6 +381,7 @@ func TestScopedQuotaPartialOutputAcrossProtocols(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				r := p.request(ctx, key, "hi", true, 20)
+				r.Header.Set("X-Conversation-Id", conversation)
 				r.URL.Scheme, r.URL.Host = "http", strings.TrimPrefix(gateway.URL, "http://")
 				resp, err := gateway.Client().Do(r)
 				if err != nil {
@@ -408,6 +417,23 @@ func TestScopedQuotaPartialOutputAcrossProtocols(t *testing.T) {
 				assertScopedUsage(t, g, 1, tc.tokens)
 				if hits.Load() != 1 {
 					t.Fatalf("stream rotated after output: %d upstream attempts", hits.Load())
+				}
+				if !g.pool.IsEligible(primary.UID) {
+					t.Fatal("interrupted stream penalized the account")
+				}
+				if uid, _, _ := g.h.cfg.Session.Lookup(sessKey); uid != primary.UID {
+					t.Fatalf("interrupted stream lost sticky account: %q", uid)
+				}
+				wantStatus, wantCode, wantFailures := 499, "client_canceled", 0
+				if tc.upstreamDisconnect {
+					wantStatus, wantCode, wantFailures = http.StatusBadGateway, "upstream_error", 1
+				}
+				logs := g.h.cfg.ReqLog.Recent(1)
+				if len(logs) != 1 || logs[0].Status != wantStatus || logs[0].ErrorCode != wantCode {
+					t.Fatalf("want request record %d/%s, got %+v", wantStatus, wantCode, logs)
+				}
+				if got := g.h.UpstreamHealth().FailCount; got != wantFailures {
+					t.Fatalf("upstream failures = %d, want %d", got, wantFailures)
 				}
 			})
 		}

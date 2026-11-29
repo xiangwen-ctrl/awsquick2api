@@ -726,13 +726,11 @@ func TestAdvancedSlotUnavailableAccountIsNot400(t *testing.T) {
 	}
 }
 
-// P1-1: once a streaming turn is committed (e.g. after first delta), an upstream error
-// must still cool down / rate-limit the account and unbind the sticky session without rotating.
-func TestCommittedStreamErrorStillPenalizesAndUnbindsSession(t *testing.T) {
+func TestCommittedStreamRateLimitStillPenalizesAndUnbindsSession(t *testing.T) {
 	mock, handshakes := newMockQuick(t, "", func(send func(map[string]any), _ string) {
 		// Emit enough benign text to flush past the privacy DLP lookahead window and commit SSE headers.
 		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": strings.Repeat("hello world ", 25)}})
-		send(map[string]any{"type": "error", "payload": map[string]any{"message": "ThrottlingException: rate limit exceeded"}})
+		send(map[string]any{"type": "error", "payload": map[string]any{"code": "ThrottlingException", "message": "please retry later"}})
 	})
 	g := newTestGateway(t, mock.URL, "good_token", 2, nil)
 	const uid = "soc_u1_example_com_abcd"
@@ -744,17 +742,97 @@ func TestCommittedStreamErrorStillPenalizesAndUnbindsSession(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("committed stream should have HTTP 200 SSE status, got %d %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `"error"`) {
-		t.Fatalf("expected SSE error event in body: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), `"content":"hello world`) ||
+		!strings.Contains(w.Body.String(), `"code":"rate_limit_exceeded"`) {
+		t.Fatalf("expected a text delta followed by a rate-limit error: %s", w.Body.String())
 	}
 	if handshakes.Load() != 1 {
 		t.Fatalf("committed stream must not rotate/retry, handshakes=%d", handshakes.Load())
 	}
-	if g.pool.IsEligible(uid) {
-		t.Fatal("account must be placed in cooldown after committed stream upstream error")
+	if got := g.pool.Snapshot()[0].CooldownReason; g.pool.IsEligible(uid) || got != "quota_exhausted" {
+		t.Fatalf("expected rate-limit cooldown, got %q", got)
 	}
 	if _, _, stillBound := g.h.cfg.Session.Lookup(sessKey); stillBound {
 		t.Fatal("sticky session must be unbound after committed stream upstream error")
+	}
+}
+
+func TestStreamDisconnectBeforeFirstDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headerWait int
+	}{
+		{"after opening frame", 1},
+		{"before opening frame", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			disconnect := sync.OnceFunc(func() { close(release) })
+			var turns atomic.Int32
+			mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+				if turns.Add(1) == 1 {
+					if tc.headerWait > 0 {
+						<-release
+					}
+					return
+				}
+				send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "backup answer"}})
+				completeTurn(send)
+			})
+			g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) {
+				c.Upstream.HeaderWaitSeconds = tc.headerWait
+			})
+			primary := g.pool.AllAccounts(false)[0]
+			backup := *primary
+			backup.UID = "backup"
+			g.pool.AddOrUpdate(&backup)
+			const conversation = "before-first-delta"
+			sessKey := session.DeriveKey(conversation, nil)
+			g.h.cfg.Session.Bind(sessKey, primary.UID, conversation)
+
+			gateway := httptest.NewServer(g.h)
+			defer gateway.Close()
+			defer disconnect()
+			client := gateway.Client()
+			client.Timeout = 8 * time.Second
+			body := `{"model":"amazon-smart","stream":true,"conversation_id":"before-first-delta","messages":[{"role":"user","content":"hi"}]}`
+			r, err := http.NewRequest(http.MethodPost, gateway.URL+"/v1/chat/completions", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set("Authorization", "Bearer qk_test_key")
+			resp, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			disconnect()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := string(raw)
+			if resp.StatusCode != http.StatusOK || !strings.Contains(stream, `"role":"assistant"`) ||
+				!strings.Contains(stream, "data: [DONE]") {
+				t.Fatalf("expected an open and terminated SSE stream, got %d %s", resp.StatusCode, stream)
+			}
+			boundUID, _, _ := g.h.cfg.Session.Lookup(sessKey)
+			if tc.headerWait > 0 {
+				if turns.Load() != 1 || !g.pool.IsEligible(primary.UID) || boundUID != primary.UID {
+					t.Fatalf("opening frame lost account affinity: attempts=%d eligible=%v bound=%q", turns.Load(), g.pool.IsEligible(primary.UID), boundUID)
+				}
+				if strings.Contains(stream, `"content":`) || !strings.Contains(stream, `"code":"upstream_error"`) {
+					t.Fatalf("expected a transport error before any delta: %s", stream)
+				}
+			} else {
+				if turns.Load() != 2 || g.pool.IsEligible(primary.UID) || boundUID != backup.UID {
+					t.Fatalf("pre-commit disconnect did not rotate and cool down: attempts=%d eligible=%v bound=%q", turns.Load(), g.pool.IsEligible(primary.UID), boundUID)
+				}
+				if !strings.Contains(stream, `"content":"backup answer"`) || strings.Contains(stream, `"error"`) {
+					t.Fatalf("expected a clean answer from the backup account: %s", stream)
+				}
+			}
+		})
 	}
 }
 

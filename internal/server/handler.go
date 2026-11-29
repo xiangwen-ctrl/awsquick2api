@@ -864,6 +864,13 @@ func (h *Handler) runChatTurn(
 				}
 				lastErr = uerr
 
+				// An opening SSE frame or a delta makes retries unsafe. A transport
+				// failure at that point leaves the account and its affinity intact.
+				if wasCommitted && uerr.Kind == upstream.ErrKindTransport && !uerr.IsRateLimit() {
+					recordResult(acct, uerr.StatusCode, uerr.Code, nil)
+					return nil, uerr, false
+				}
+
 				// Pre-output 401: try forcing a single token refresh on this account.
 				alreadyPenalized := false
 				if !wasCommitted && uerr.IsAuthError() && !authRefreshed && h.cfg.Scheduler != nil {
@@ -892,8 +899,7 @@ func (h *Handler) runChatTurn(
 					}
 				}
 
-				// Apply appropriate pool cooldown / failure accounting even when the stream has
-				// already been committed (only retrying/rotating is skipped post-commit).
+				// Explicit rate limits still affect account eligibility after SSE starts.
 				if !alreadyPenalized {
 					if uerr.IsRateLimit() {
 						lease.MarkRateLimited("quota_exhausted", uerr.RetryAfter)
