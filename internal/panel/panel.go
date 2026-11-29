@@ -3,7 +3,9 @@
 package panel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,6 +167,7 @@ func New(cfg Config) *Panel {
 	p.mux.HandleFunc("POST /panel/api/playground", p.withAuth(p.handlePlayground))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.handleConfigGet))
 	p.mux.HandleFunc("PUT /panel/api/config", p.withAuth(p.handleConfigSave))
+	p.mux.HandleFunc("PATCH /panel/api/config", p.withAuth(p.handleQuickConfigSave))
 	p.mux.HandleFunc("GET /panel/api/requests", p.withAuth(p.handleRequests))
 	p.mux.HandleFunc("DELETE /panel/api/requests", p.withAuth(p.handleRequestsClear))
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.handleLogs))
@@ -820,7 +823,7 @@ func (p *Panel) handleClaudeAliasesToggle(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := p.patchConfig(map[string]any{"features": map[string]any{"claude_aliases": req.Enabled}}); err != nil {
+	if _, err := p.patchConfig(map[string]any{"features": map[string]any{"claude_aliases": req.Enabled}}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -1049,7 +1052,7 @@ func (p *Panel) handleStrictPrivacyToggle(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing enabled"})
 		return
 	}
-	if err := p.patchConfig(map[string]any{"features": map[string]any{"strict_privacy_dlp": *req.Enabled}}); err != nil {
+	if _, err := p.patchConfig(map[string]any{"features": map[string]any{"strict_privacy_dlp": *req.Enabled}}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -1068,6 +1071,12 @@ func (p *Panel) handleConfigGet(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	etag, err := configETag(cfg)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	w.Header().Set("ETag", etag)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config":        cfg,
 		"config_path":   p.cfg.ConfigPath,
@@ -1075,23 +1084,131 @@ func (p *Panel) handleConfigGet(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// Use the persisted configuration view so dedicated panel operations and
+// changes loaded from disk also invalidate old snapshots.
+func configETag(cfg *config.Config) (string, error) {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`"%x"`, sha256.Sum256(raw)), nil
+}
+
 func (p *Panel) handleConfigSave(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.SaveConfig == nil {
+	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config save unavailable"})
 		return
 	}
-	raw, err := io.ReadAll(r.Body)
+	if len(r.Header.Values("If-Match")) != 1 || r.Header.Get("If-Match") == "" {
+		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": "If-Match with the loaded configuration version is required"})
+		return
+	}
+	raw, ok := readConfigWriteBody(w, r)
+	if !ok {
+		return
+	}
+	res, status, err := p.saveConfigIfCurrent(raw, r.Header.Get("If-Match"))
+	if err != nil {
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeConfigSaveResult(w, res)
+}
+
+func (p *Panel) saveConfigIfCurrent(raw []byte, match string) (SaveConfigResult, int, error) {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	cfg, err := p.cfg.LoadConfig()
+	if err != nil {
+		return SaveConfigResult{}, http.StatusInternalServerError, err
+	}
+	current, err := configETag(cfg)
+	if err != nil {
+		return SaveConfigResult{}, http.StatusInternalServerError, err
+	}
+	if match != current {
+		return SaveConfigResult{}, http.StatusPreconditionFailed, errors.New("configuration changed since it was loaded; reload and reapply your edits")
+	}
+	res, err := p.cfg.SaveConfig(raw)
+	if err != nil {
+		return SaveConfigResult{}, http.StatusBadRequest, err
+	}
+	return res, http.StatusOK, nil
+}
+
+func (p *Panel) handleQuickConfigSave(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config save unavailable"})
+		return
+	}
+	raw, ok := readConfigWriteBody(w, r)
+	if !ok {
+		return
+	}
+	patch, err := parseQuickConfigPatch(raw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	p.saveMu.Lock()
-	res, serr := p.cfg.SaveConfig(raw)
-	p.saveMu.Unlock()
-	if serr != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": serr.Error()})
+	res, err := p.patchConfig(patch)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	writeConfigSaveResult(w, res)
+}
+
+func readConfigWriteBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body exceeds size limit"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "could not read config request"})
+		}
+		return nil, false
+	}
+	return raw, true
+}
+
+func parseQuickConfigPatch(raw []byte) (map[string]any, error) {
+	var sections map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sections); err != nil || len(sections) == 0 {
+		return nil, errors.New("expected a non-empty quick config object")
+	}
+	patch := make(map[string]any, len(sections))
+	for section, fields := range sections {
+		if len(fields) == 0 {
+			return nil, errors.New("expected non-empty quick config sections")
+		}
+		values := make(map[string]any, len(fields))
+		for field, value := range fields {
+			name := section + "." + field
+			var dst any
+			switch name {
+			case "upstream.proxy_url", "upstream.default_model", "pool.selection_strategy", "thinking.policy", "thinking.default_effort":
+				dst = new(string)
+			case "upstream.single_client_thread_reuse", "upstream.web_search":
+				dst = new(bool)
+			case "pool.max_rotate":
+				dst = new(int)
+			case "server.trusted_hosts", "server.cors_allowed_origins":
+				dst = new([]string)
+			default:
+				return nil, errors.New("unsupported quick config field")
+			}
+			if bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
+				return nil, fmt.Errorf("invalid value for %s", name)
+			}
+			values[field] = value
+		}
+		patch[section] = values
+	}
+	return patch, nil
+}
+
+func writeConfigSaveResult(w http.ResponseWriter, res SaveConfigResult) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"restart_required":    res.RestartRequired,
@@ -1101,26 +1218,31 @@ func (p *Panel) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (p *Panel) patchConfig(patch map[string]any) error {
+func (p *Panel) patchConfig(patch map[string]any) (SaveConfigResult, error) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
-		return fmt.Errorf("config save unavailable")
+		return SaveConfigResult{}, errors.New("config save unavailable")
 	}
 	cfg, err := p.cfg.LoadConfig()
 	if err != nil {
-		return err
+		return SaveConfigResult{}, err
 	}
-	baseBytes, _ := json.Marshal(cfg)
-	var base map[string]any
-	_ = json.Unmarshal(baseBytes, &base)
-	merged := mergeMap(base, patch)
-	out, err := json.Marshal(merged)
+	baseBytes, err := json.Marshal(cfg)
 	if err != nil {
-		return err
+		return SaveConfigResult{}, err
 	}
-	_, err = p.cfg.SaveConfig(out)
-	return err
+	var base map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(baseBytes))
+	decoder.UseNumber()
+	if err := decoder.Decode(&base); err != nil {
+		return SaveConfigResult{}, err
+	}
+	out, err := json.Marshal(mergeMap(base, patch))
+	if err != nil {
+		return SaveConfigResult{}, err
+	}
+	return p.cfg.SaveConfig(out)
 }
 
 func mergeMap(dst, src map[string]any) map[string]any {

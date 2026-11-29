@@ -81,7 +81,7 @@
     return "#";
   }
 
-  async function api(path, opts = {}) {
+  async function api(path, opts = {}, includeETag = false) {
     const headers = { ...(opts.headers || {}), Authorization: `Bearer ${adminKey}` };
     if (opts.body !== undefined && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
@@ -105,9 +105,11 @@
       data = { raw: text };
     }
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
-    return data;
+    return includeETag ? { data, etag: res.headers.get("ETag") } : data;
   }
 
   function fmtTime(ms) {
@@ -246,7 +248,7 @@
         models: loadModels,
         keys: loadKeys,
         requests: loadRequests,
-        config: loadConfig,
+        config: loadConfigTab,
         logs: loadLogs,
       };
       if (tabLoaders[tab]) {
@@ -1025,6 +1027,11 @@ wire_api = "responses"`;
   });
 
   // --- Config ---
+  let configETag = "";
+  let configBaseline = "";
+  let quickBaseline = null;
+  let configBusy = false;
+
   function fillQuickConfig(cfg) {
     if (!cfg || typeof cfg !== "object") return;
     const srv = cfg.server || {};
@@ -1036,16 +1043,58 @@ wire_api = "responses"`;
     $("qcfg-thinking-policy").value = th.policy || "client";
     $("qcfg-thinking-effort").value = th.default_effort || "off";
     $("qcfg-strategy").value = pl.selection_strategy || "weighted";
+    $("qcfg-max-rotate").value = String(pl.max_rotate ?? 3);
     $("qcfg-trusted-hosts").value = Array.isArray(srv.trusted_hosts) ? srv.trusted_hosts.join(", ") : "";
     $("qcfg-cors-origins").value = Array.isArray(srv.cors_allowed_origins) ? srv.cors_allowed_origins.join(", ") : "";
     $("qcfg-thread-reuse").checked = !!up.single_client_thread_reuse;
     $("qcfg-web-search").checked = !!up.web_search;
   }
 
-  async function loadConfig() {
-    const data = await api("/panel/api/config");
-    $("config-editor").value = JSON.stringify(data.config, null, 2) + "\n";
+  function quickConfigValues() {
+    return {
+      server: {
+        trusted_hosts: splitCSV($("qcfg-trusted-hosts").value),
+        cors_allowed_origins: splitCSV($("qcfg-cors-origins").value),
+      },
+      upstream: {
+        proxy_url: $("qcfg-proxy").value.trim(),
+        default_model: $("qcfg-default-model").value,
+        single_client_thread_reuse: $("qcfg-thread-reuse").checked,
+        web_search: $("qcfg-web-search").checked,
+      },
+      pool: {
+        selection_strategy: $("qcfg-strategy").value,
+        max_rotate: Number($("qcfg-max-rotate").value),
+      },
+      thinking: {
+        policy: $("qcfg-thinking-policy").value,
+        default_effort: $("qcfg-thinking-effort").value,
+      },
+    };
+  }
+
+  function quickConfigPatch(current) {
+    const patch = {};
+    for (const [section, values] of Object.entries(current)) {
+      for (const [field, value] of Object.entries(values)) {
+        if (JSON.stringify(value) !== JSON.stringify(quickBaseline[section][field])) {
+          (patch[section] ??= {})[field] = value;
+        }
+      }
+    }
+    return patch;
+  }
+
+  async function loadConfig(preserveDraft = false) {
+    const { data, etag } = await api("/panel/api/config", {}, true);
+    if (!etag) throw new Error("未读取到配置版本，请重新读取。");
+    if (!preserveDraft) {
+      configETag = etag;
+      configBaseline = JSON.stringify(data.config, null, 2) + "\n";
+      $("config-editor").value = configBaseline;
+    }
     fillQuickConfig(data.config);
+    quickBaseline = quickConfigValues();
     const banner = $("config-env-banner");
     if (data.env_overrides?.length) {
       banner.textContent = "以下环境变量正在覆盖配置值：" + data.env_overrides.join(", ");
@@ -1053,62 +1102,90 @@ wire_api = "responses"`;
     } else {
       banner.classList.add("hidden");
     }
-    $("config-msg").classList.add("hidden");
-    $("config-err").classList.add("hidden");
   }
 
-  async function saveConfigRaw(raw) {
+  async function runConfigAction(action) {
+    if (configBusy) return;
+    configBusy = true;
+    const inputs = document.querySelectorAll("#tab-config input, #tab-config select, #tab-config button");
+    inputs.forEach((el) => { el.disabled = true; });
+    $("config-editor").readOnly = true;
     $("config-msg").classList.add("hidden");
     $("config-err").classList.add("hidden");
     try {
-      const parsed = JSON.parse(raw);
-      const res = await api("/panel/api/config", { method: "PUT", body: raw });
-      if (res.effective_admin_key && res.effective_admin_key !== adminKey) {
-        adminKey = res.effective_admin_key;
-        saveAdminKey(adminKey, rememberLogin);
-      }
-      if (typeof res.effective_api_key === "string") {
-        inferenceApiKey = res.effective_api_key;
-        renderSnippets();
-      }
-      fillQuickConfig(parsed);
-      const restartNote = res.restart_required?.length ? `（以下字段需重启后生效：${res.restart_required.join(", ")}）` : "（已全部即时热生效）";
-      $("config-msg").textContent = "配置已保存 " + restartNote;
-      $("config-msg").classList.remove("hidden");
-      showToast("配置已保存");
-      await loadOverview();
-    } catch (e) {
-      $("config-err").textContent = e.message;
+      await action();
+    } catch (err) {
+      const message = err.status === 412
+        ? "配置已被其他操作更新。草稿已保留，请复制需要保留的内容，点击“重新读取”后重新应用修改。"
+        : err.message;
+      $("config-err").textContent = message;
       $("config-err").classList.remove("hidden");
+      if (message && message !== "unauthorized") showToast(message, true);
+    } finally {
+      $("config-editor").readOnly = false;
+      inputs.forEach((el) => { el.disabled = false; });
+      configBusy = false;
     }
   }
 
-  $("btn-reload-config").addEventListener("click", loadConfig);
-  $("btn-save-config").addEventListener("click", () => saveConfigRaw($("config-editor").value));
-  $("btn-save-quick-cfg").addEventListener("click", async () => {
-    try {
-      const cfg = JSON.parse($("config-editor").value);
-      cfg.server = cfg.server || {};
-      cfg.upstream = cfg.upstream || {};
-      cfg.pool = cfg.pool || {};
-      cfg.thinking = cfg.thinking || {};
-      cfg.upstream.proxy_url = $("qcfg-proxy").value.trim();
-      cfg.upstream.default_model = $("qcfg-default-model").value;
-      cfg.upstream.single_client_thread_reuse = $("qcfg-thread-reuse").checked;
-      cfg.upstream.web_search = $("qcfg-web-search").checked;
-      cfg.thinking.policy = $("qcfg-thinking-policy").value;
-      cfg.thinking.default_effort = $("qcfg-thinking-effort").value;
-      cfg.pool.selection_strategy = $("qcfg-strategy").value;
-      cfg.server.trusted_hosts = splitCSV($("qcfg-trusted-hosts").value);
-      cfg.server.cors_allowed_origins = splitCSV($("qcfg-cors-origins").value);
-      const formatted = JSON.stringify(cfg, null, 2) + "\n";
-      $("config-editor").value = formatted;
-      await saveConfigRaw(formatted);
-    } catch (e) {
-      $("config-err").textContent = "解析当前配置 JSON 失败：" + e.message;
-      $("config-err").classList.remove("hidden");
+  async function saveConfig(opts, preserveDraft, onSaved) {
+    const res = await api("/panel/api/config", opts);
+    onSaved();
+    if (res.effective_admin_key && res.effective_admin_key !== adminKey) {
+      adminKey = res.effective_admin_key;
+      saveAdminKey(adminKey, rememberLogin);
     }
-  });
+    if (typeof res.effective_api_key === "string") {
+      inferenceApiKey = res.effective_api_key;
+      renderSnippets();
+    }
+    const restartNote = res.restart_required?.length ? `（以下字段需重启后生效：${res.restart_required.join(", ")}）` : "（已全部即时热生效）";
+    $("config-msg").textContent = "配置已保存 " + restartNote;
+    $("config-msg").classList.remove("hidden");
+    showToast("配置已保存");
+    try {
+      await loadConfig(preserveDraft);
+    } catch (err) {
+      if (err.message === "unauthorized") throw err;
+      throw new Error("配置已保存，读取最新配置失败，请点击“重新读取”。");
+    }
+    await loadOverview().catch(reportAsyncError);
+  }
+
+  const hasConfigDraft = () => $("config-editor").value !== configBaseline;
+  const hasQuickConfigDraft = () => quickBaseline && Object.keys(quickConfigPatch(quickConfigValues())).length > 0;
+
+  async function loadConfigTab() {
+    if (!hasConfigDraft() && !hasQuickConfigDraft()) await runConfigAction(() => loadConfig());
+  }
+
+  $("btn-reload-config").addEventListener("click", () => runConfigAction(async () => {
+    if ((hasConfigDraft() || hasQuickConfigDraft()) &&
+        !confirm("重新读取将替换当前未保存的编辑。请先复制需要保留的草稿。确定重新读取？")) return;
+    await loadConfig();
+  }));
+  $("btn-save-config").addEventListener("click", () => runConfigAction(async () => {
+    if (!configETag) throw new Error("请先重新读取配置。");
+    const raw = $("config-editor").value;
+    JSON.parse(raw);
+    await saveConfig({ method: "PUT", headers: { "If-Match": configETag }, body: raw }, false, () => {
+      configBaseline = raw;
+      configETag = "";
+    });
+  }));
+  $("btn-save-quick-cfg").addEventListener("click", () => runConfigAction(async () => {
+    if (!quickBaseline) throw new Error("请先重新读取配置。");
+    const current = quickConfigValues();
+    const patch = quickConfigPatch(current);
+    if (!Object.keys(patch).length) {
+      showToast("快捷配置没有改动");
+      return;
+    }
+    if (patch.pool?.max_rotate !== undefined && (!Number.isSafeInteger(current.pool.max_rotate) || current.pool.max_rotate < 1)) {
+      throw new Error("每次请求最大轮换次数须为正整数。");
+    }
+    await saveConfig({ method: "PATCH", body: patch }, hasConfigDraft(), () => { quickBaseline = current; });
+  }));
 
   // --- Logs & ZIP Export ---
   async function loadLogs() {

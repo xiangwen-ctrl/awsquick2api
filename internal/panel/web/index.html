@@ -317,6 +317,10 @@
               </select>
             </div>
             <div class="form-row">
+              <label class="muted" for="qcfg-max-rotate">每次请求最大轮换次数（pool.max_rotate）</label>
+              <input id="qcfg-max-rotate" type="number" min="1" step="1" />
+            </div>
+            <div class="form-row">
               <label class="muted" for="qcfg-trusted-hosts">反代信任 Host（server.trusted_hosts）</label>
               <input id="qcfg-trusted-hosts" type="text" placeholder="逗号分隔，如 quick.example.com" />
             </div>

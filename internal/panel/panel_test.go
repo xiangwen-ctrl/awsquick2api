@@ -433,6 +433,127 @@ func TestPanelStrictPrivacyToggle(t *testing.T) {
 	}
 }
 
+func TestPanelConfigRejectsStaleFullSave(t *testing.T) {
+	const path = "/panel/api/config"
+	pn, mc, _ := newHardeningPanel(t, nil)
+	read := func() (config.Config, string) {
+		t.Helper()
+		w := doPanelReq(pn, http.MethodGet, path, "localhost", "", testAdminKey, nil)
+		var body struct{ Config config.Config }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); w.Code != 200 || err != nil {
+			t.Fatalf("load config: %d (%v)", w.Code, err)
+		}
+		return body.Config, w.Header().Get("ETag")
+	}
+	put := func(cfg config.Config, match string) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(raw))
+		r.Host = "localhost"
+		r.Header.Set("Authorization", "Bearer "+testAdminKey)
+		r.Header.Set("Content-Type", "application/json")
+		if match != "" {
+			r.Header.Set("If-Match", match)
+		}
+		w := httptest.NewRecorder()
+		pn.ServeHTTP(w, r)
+		return w
+	}
+
+	a, aVersion := read()
+	b, bVersion := read()
+	a.Features.StrictPrivacyDLP = false
+	b.Pool.MaxRotate++
+	if w := put(a, aVersion); w.Code != http.StatusOK {
+		t.Fatalf("client A: want 200, got %d", w.Code)
+	}
+	if w := put(b, bVersion); w.Code != http.StatusPreconditionFailed {
+		t.Errorf("stale client B: want 412, got %d", w.Code)
+	}
+	if got := mc.get(); got.Features.StrictPrivacyDLP || got.Pool.MaxRotate != a.Pool.MaxRotate {
+		t.Fatal("stale full save overwrote current config")
+	}
+	if aVersion == "" || aVersion != bVersion {
+		t.Fatalf("clients must start on the same non-empty version")
+	}
+	for _, tc := range []struct {
+		match string
+		code  int
+	}{{"", http.StatusPreconditionRequired}, {"*", http.StatusPreconditionFailed}} {
+		if w := put(b, tc.match); w.Code != tc.code {
+			t.Fatalf("If-Match %q: want %d, got %d", tc.match, tc.code, w.Code)
+		}
+	}
+
+	latest, latestVersion := read()
+	if latestVersion == aVersion || latest.Features.StrictPrivacyDLP {
+		t.Fatal("reload did not reflect client A's save")
+	}
+	latest.Pool.MaxRotate = b.Pool.MaxRotate
+	if w := put(latest, latestVersion); w.Code != http.StatusOK {
+		t.Fatalf("reapplied client B: want 200, got %d", w.Code)
+	}
+	toggle := doPanelReq(pn, http.MethodPatch, "/panel/api/features/strict-privacy-dlp", "localhost", "", testAdminKey, map[string]any{"enabled": true})
+	if toggle.Code != http.StatusOK {
+		t.Fatalf("overview toggle: want 200, got %d", toggle.Code)
+	}
+	if w := put(latest, latestVersion); w.Code != http.StatusPreconditionFailed {
+		t.Fatalf("old save after overview toggle: want 412, got %d", w.Code)
+	}
+	if got := mc.get(); !got.Features.StrictPrivacyDLP || got.Pool.MaxRotate != latest.Pool.MaxRotate {
+		t.Fatal("toggle or reapplied change was lost")
+	}
+}
+
+func TestPanelQuickConfigPatchesCurrentConfig(t *testing.T) {
+	const path = "/panel/api/config"
+	pn, mc, _ := newHardeningPanel(t, nil)
+	toggle := doPanelReq(pn, http.MethodPatch, "/panel/api/features/strict-privacy-dlp", "localhost", "", testAdminKey, map[string]any{"enabled": false})
+	if toggle.Code != http.StatusOK {
+		t.Fatalf("overview toggle: want 200, got %d", toggle.Code)
+	}
+	for _, patch := range []string{
+		`{"pool":{"max_rotate":7}}`,
+		`{"upstream":{"web_search":true}}`,
+		`{"server":{"trusted_hosts":[]}}`,
+	} {
+		w := doPanelReq(pn, http.MethodPatch, path, "localhost", "", testAdminKey, json.RawMessage(patch))
+		if w.Code != http.StatusOK {
+			t.Errorf("patch: want 200, got %d", w.Code)
+		}
+	}
+	if got := mc.get(); got.Features.StrictPrivacyDLP || got.Pool.MaxRotate != 7 || !got.Upstream.WebSearch {
+		t.Fatal("partial save lost a previous update")
+	}
+	for _, patch := range []string{
+		`{"admin_key":"example"}`,
+		`{"pool":{"max_rotate":null}}`,
+		`{"pool":{"max_in_flight":1}}`,
+		`{"upstream":{"web_search":"true"}}`,
+	} {
+		if w := doPanelReq(pn, http.MethodPatch, path, "localhost", "", testAdminKey, json.RawMessage(patch)); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid patch: want 400, got %d", w.Code)
+		}
+	}
+	body := json.RawMessage(`{"pool":{"max_rotate":8}}`)
+	if w := doPanelReq(pn, http.MethodPatch, path, "localhost", "", "qk_inference_only_key", body); w.Code != http.StatusUnauthorized {
+		t.Fatalf("inference key: want 401, got %d", w.Code)
+	}
+	r := httptest.NewRequest(http.MethodPatch, path, bytes.NewReader(body))
+	r.Host = "localhost"
+	r.Header.Set("Authorization", "Bearer "+testAdminKey)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	w := httptest.NewRecorder()
+	pn.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden || mc.get().Pool.MaxRotate != 7 {
+		t.Fatalf("cross-origin patch: want 403 and no write, got %d", w.Code)
+	}
+}
+
 func TestPanelModelRenameSyncsConfig(t *testing.T) {
 	pn, mc, _ := newHardeningPanel(t, nil)
 	cat := pn.cfg.Upstream.GetCatalog()
