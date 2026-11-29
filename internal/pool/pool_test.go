@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -72,6 +73,92 @@ func TestPoolAcquireRotateCooldownAndPersistence(t *testing.T) {
 	views := p2.Snapshot()
 	if len(views) != 2 || views[1].TotalTokens != 1234 || views[1].Quota.MonthlyLimit != 500 {
 		t.Fatalf("restored pool mismatch: %+v", views)
+	}
+}
+
+func TestRoundRobinSelection(t *testing.T) {
+	acquire := func(t *testing.T, p *Pool, opts AcquireOptions, want string) *Lease {
+		t.Helper()
+		l, err := p.AcquireWith(t.Context(), opts)
+		if err != nil || l == nil || l.UID() != want {
+			t.Fatalf("want %s, got %v (err=%v)", want, l, err)
+		}
+		return l
+	}
+
+	t.Run("sorted order and wrap", func(t *testing.T) {
+		p := newTestPool(StrategyRoundRobin, 1, "d", "b", "a", "c")
+		for _, want := range []string{"a", "b", "c", "d", "a", "b"} {
+			acquire(t, p, AcquireOptions{}, want).Release()
+		}
+	})
+	t.Run("skip busy cooling and excluded", func(t *testing.T) {
+		p := newTestPool(StrategyRoundRobin, 1, "a", "b", "c", "d")
+		acquire(t, p, AcquireOptions{}, "a").Release()
+		b := acquire(t, p, AcquireOptions{PreferredUID: "b"}, "b")
+		p.MarkRateLimited("c", "test", time.Hour)
+		acquire(t, p, AcquireOptions{Exclude: map[string]bool{"d": true}}, "a").Release()
+		b.Release()
+		acquire(t, p, AcquireOptions{}, "b").Release()
+		acquire(t, p, AcquireOptions{Exclude: map[string]bool{"d": false}}, "d").Release()
+	})
+	t.Run("sticky does not move cursor and obeys filters", func(t *testing.T) {
+		p := newTestPool(StrategyRoundRobin, 1, "a", "b", "c")
+		acquire(t, p, AcquireOptions{PreferredUID: "c"}, "c").Release()
+		acquire(t, p, AcquireOptions{PreferredUID: "b", Exclude: map[string]bool{"b": true}}, "a").Release()
+		acquire(t, p, AcquireOptions{}, "b").Release()
+	})
+	t.Run("cursor normalizes after deletion", func(t *testing.T) {
+		p := newTestPool(StrategyRoundRobin, 1, "a", "b", "c", "d", "e")
+		for _, want := range []string{"a", "b", "c"} {
+			acquire(t, p, AcquireOptions{}, want).Release()
+		}
+		p.Remove("c")
+		p.Remove("d")
+		p.Remove("e")
+		acquire(t, p, AcquireOptions{}, "b").Release()
+		acquire(t, p, AcquireOptions{}, "a").Release()
+	})
+	t.Run("fresh quota tier wins even when busy", func(t *testing.T) {
+		p := newTestPool(StrategyRoundRobin, 1, "a", "b")
+		exhausted := QuotaInfo{Known: true, MonthlyLimit: 100, MonthlyUsed: 100}
+		p.UpdateQuota("a", exhausted)
+		b := acquire(t, p, AcquireOptions{PreferredUID: "a"}, "b")
+		if _, err := p.AcquireWith(t.Context(), AcquireOptions{PreferredUID: "a"}); !errors.Is(err, ErrPoolBusy) {
+			t.Fatalf("want busy while a fresh account is eligible, got %v", err)
+		}
+		p.UpdateQuota("b", exhausted)
+		acquire(t, p, AcquireOptions{}, "a").Release()
+		b.Release()
+		acquire(t, p, AcquireOptions{}, "b").Release()
+	})
+}
+
+func BenchmarkPoolRoundRobinBusyPrefix(b *testing.B) {
+	for _, accounts := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprint(accounts), func(b *testing.B) {
+			uids := make([]string, accounts)
+			for i := range uids {
+				uids[i] = fmt.Sprintf("account-%05d", i)
+			}
+			p := newTestPool(StrategyRoundRobin, 1, uids...)
+			for _, uid := range uids[:accounts/2] {
+				p.byUID[uid].inFlight = 1
+			}
+			now := time.Now()
+			b.ReportAllocs()
+			for b.Loop() {
+				p.mu.Lock()
+				p.rrIdx = 0
+				lease, _ := p.pickLocked(now, AcquireOptions{})
+				if lease == nil || lease.UID() != uids[accounts/2] {
+					b.Fatal("incorrect selection after the busy prefix")
+				}
+				// Restore the same occupancy without benchmarking the release path.
+				lease.entry.inFlight--
+				p.mu.Unlock()
+			}
+		})
 	}
 }
 

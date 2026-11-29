@@ -879,24 +879,34 @@ func (p *Pool) chooseLocked(ready []*entry) *entry {
 	case StrategySequential:
 		chosen = ready[0]
 	case StrategyRoundRobin:
-		if len(p.order) > 0 {
-			for i := 0; i < len(p.order); i++ {
-				uid := p.order[(p.rrIdx+i)%len(p.order)]
-				for _, e := range ready {
-					if e.acct.UID == uid {
-						chosen = e
-						p.rrIdx = (p.rrIdx + i + 1) % len(p.order)
-						break
-					}
-				}
-				if chosen != nil {
-					break
-				}
+		n := len(p.order)
+		// ready retains the order established by pickLocked. Find the first
+		// match at or after the cursor, or wrap to the first ready account.
+		if n == 0 {
+			return ready[0]
+		}
+		cursor := p.rrIdx % n // Account removal can leave the cursor beyond the end.
+		firstMatch, readyIndex := -1, 0
+		for i, uid := range p.order {
+			if ready[readyIndex].acct.UID != uid {
+				continue
+			}
+			if i >= cursor {
+				p.rrIdx = (i + 1) % n
+				return ready[readyIndex]
+			}
+			if readyIndex == 0 {
+				firstMatch = i
+			}
+			readyIndex++
+			if readyIndex == len(ready) {
+				break
 			}
 		}
-		if chosen == nil {
-			chosen = ready[0]
+		if firstMatch >= 0 {
+			p.rrIdx = (firstMatch + 1) % n
 		}
+		return ready[0]
 	default: // weighted: prefer lower in-flight and higher remaining quota headroom
 		minFlight := math.MaxInt
 		for _, e := range ready {
