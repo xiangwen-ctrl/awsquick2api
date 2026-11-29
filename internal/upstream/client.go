@@ -30,10 +30,8 @@ type Client struct {
 	trMu    sync.Mutex
 	trCache *cachedTransport
 
-	gwHostMu      sync.Mutex
-	gwHosts       map[string]gwHostEntry
-	settingsMu    sync.Mutex
-	settingsCache map[string]settingsCacheEntry
+	gwHostMu sync.Mutex
+	gwHosts  map[string]gwHostEntry
 }
 
 func NewClient(cfg config.UpstreamConfig, cat *ModelCatalog) *Client {
@@ -41,11 +39,10 @@ func NewClient(cfg config.UpstreamConfig, cat *ModelCatalog) *Client {
 		cat = DefaultCatalog()
 	}
 	return &Client{
-		Threads:       NewThreadStore(),
-		cfg:           cfg,
-		catalog:       cat,
-		gwHosts:       map[string]gwHostEntry{},
-		settingsCache: map[string]settingsCacheEntry{},
+		Threads: NewThreadStore(),
+		cfg:     cfg,
+		catalog: cat,
+		gwHosts: map[string]gwHostEntry{},
 	}
 }
 

@@ -45,12 +45,6 @@ type SpentAllowance struct {
 	RetryAfter time.Duration
 }
 
-type settingsCacheEntry struct {
-	at       time.Time
-	advanced bool
-	raw      map[string]any
-}
-
 func (c *Client) accountHTTPClient(_ *auth.Account, timeout time.Duration) (*http.Client, error) {
 	return c.upstreamHTTPClient(timeout)
 }
@@ -546,19 +540,11 @@ func SpentAllowanceFromQuota(q pool.QuotaInfo, now time.Time) *SpentAllowance {
 	return &best
 }
 
-// CheckAdvanced checks via api/ws-rpc get_settings (cached 2 min) whether the account has advanced mode enabled.
+// CheckAdvanced fetches the account's Advanced setting via api/ws-rpc get_settings.
 func (c *Client) CheckAdvanced(ctx context.Context, acct *auth.Account) (bool, error) {
 	if acct == nil {
 		return false, nil
 	}
-	key := acct.TenantURL + "|" + acct.UID
-	c.settingsMu.Lock()
-	if hit, ok := c.settingsCache[key]; ok && time.Since(hit.at) < 2*time.Minute {
-		c.settingsMu.Unlock()
-		return hit.advanced, nil
-	}
-	c.settingsMu.Unlock()
-
 	res, err := c.InvokeQBS(ctx, acct, "api/ws-rpc", http.MethodPost, map[string]any{
 		"type":    "get_settings",
 		"payload": map[string]any{},
@@ -602,12 +588,6 @@ func (c *Client) CheckAdvanced(ctx context.Context, acct *auth.Account) (bool, e
 			}
 		}
 	}
-	c.settingsMu.Lock()
-	if len(c.settingsCache) > 64 {
-		c.settingsCache = map[string]settingsCacheEntry{}
-	}
-	c.settingsCache[key] = settingsCacheEntry{at: time.Now(), advanced: adv, raw: payload}
-	c.settingsMu.Unlock()
 	return adv, nil
 }
 

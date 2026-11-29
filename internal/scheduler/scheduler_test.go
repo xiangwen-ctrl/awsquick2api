@@ -144,6 +144,13 @@ func TestRefreshOneQuotaAdvancedFollowsAuthoritativeResult(t *testing.T) {
 		t.Fatal("expected advanced enabled")
 	}
 
+	// A credential rotation invalidates the probe cache but preserves the last known setting.
+	acct, revision := p.CredentialSnapshot("a1")
+	acct.AccessToken = "rotated"
+	if saved, err := (pool.CredentialStore{Pool: p}).CommitRefresh("a1", revision, acct); err != nil || saved == nil {
+		t.Fatalf("rotate: %v", err)
+	}
+
 	// Undetermined check keeps the previous authoritative value.
 	up.advFn = func(*auth.Account) (bool, error) { return false, errors.New("timeout") }
 	if _, err := s.RefreshOneQuota(ctx, "a1"); err != nil {
@@ -407,7 +414,6 @@ func TestStaleQuotaRefreshDoesNotChangeReaddedAccount(t *testing.T) {
 			<-started
 			p.Remove(uid)
 			readded := old.Clone()
-			readded.AccessToken = "new-account-token"
 			p.AddOrUpdate(readded)
 			p.UpdateQuota(uid, pool.QuotaInfo{Known: true, MonthlyLimit: 200})
 			close(release)

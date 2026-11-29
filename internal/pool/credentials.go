@@ -32,6 +32,16 @@ func (p *Pool) CredentialSnapshotForLease(lease *Lease) (*auth.Account, uint64) 
 	return p.credentialSnapshot(lease.uid, lease)
 }
 
+// CredentialSnapshotForQuota returns the credentials only while the quota target is active.
+func (p *Pool) CredentialSnapshotForQuota(target QuotaTarget) (*auth.Account, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.quotaTargetEntryLocked(target); e != nil {
+		return e.acct.Clone(), e.credentialVersion
+	}
+	return nil, 0
+}
+
 func (p *Pool) credentialSnapshot(uid string, lease *Lease) (*auth.Account, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -174,19 +184,24 @@ func (s CredentialStore) PendingUIDs() []string {
 
 // FlushPending retries the latest credentials, without a second token exchange.
 func (s CredentialStore) FlushPending(uid string) (bool, error) {
-	return s.flushPending(uid, nil)
+	return s.flushPending(uid, func() *entry { return s.Pool.byUID[uid] })
 }
 
 // FlushPendingForLease retries a pending write for the leased entry only.
 func (s CredentialStore) FlushPendingForLease(lease *Lease) (bool, error) {
-	return s.flushPending(lease.uid, lease)
+	return s.flushPending(lease.uid, func() *entry { return s.Pool.entryForLocked(lease.uid, lease) })
 }
 
-func (s CredentialStore) flushPending(uid string, lease *Lease) (bool, error) {
+// FlushPendingForQuota retries a pending write for the quota target only.
+func (s CredentialStore) FlushPendingForQuota(target QuotaTarget) (bool, error) {
+	return s.flushPending(target.uid, func() *entry { return s.Pool.quotaTargetEntryLocked(target) })
+}
+
+func (s CredentialStore) flushPending(uid string, entryLocked func() *entry) (bool, error) {
 	attempted := false
 	err := s.Pool.withUIDLock(s.Pool.credentialLocks, uid, func() error {
 		s.Pool.mu.Lock()
-		e := s.Pool.entryForLocked(uid, lease)
+		e := entryLocked()
 		var acct *auth.Account
 		var version uint64
 		if e != nil && e.credentialPending {
