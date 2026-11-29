@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"awsquick2api/internal/config"
 	"awsquick2api/internal/pool"
 	"awsquick2api/internal/reqlog"
+	"awsquick2api/internal/scheduler"
 	"awsquick2api/internal/upstream"
 )
 
@@ -226,6 +229,98 @@ func doPanelReq(pn *Panel, method, path, host, remote, key string, body any) *ht
 	w := httptest.NewRecorder()
 	pn.ServeHTTP(w, req)
 	return w
+}
+
+type panelQuotaSource struct {
+	get func(*auth.Account) pool.QuotaInfo
+}
+
+func (q panelQuotaSource) RefreshToken(_ context.Context, a *auth.Account) (*auth.Account, error) {
+	return a, nil
+}
+
+func (q panelQuotaSource) GetQuota(_ context.Context, a *auth.Account) (pool.QuotaInfo, error) {
+	return q.get(a), nil
+}
+
+func (panelQuotaSource) CheckAdvanced(context.Context, *auth.Account) (bool, error) {
+	return false, nil
+}
+
+func TestQuotaRefreshScheduledBatchAndManualPanel(t *testing.T) {
+	const uid, other = "soc_panel_quota", "soc_panel_other"
+	for _, path := range []string{"/panel/api/accounts/" + uid + "/quota", "/panel/api/accounts/refresh-quotas"} {
+		t.Run(path, func(t *testing.T) {
+			started, release, otherStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var calls, otherCalls atomic.Int32
+			var sch *scheduler.Scheduler
+			pn, _, p := newHardeningPanel(t, func(pc *Config) {
+				sch = scheduler.New(scheduler.Config{Pool: pc.Pool, Upstream: panelQuotaSource{get: func(a *auth.Account) pool.QuotaInfo {
+					used := 90.0
+					if a.UID == uid && calls.Add(1) == 1 {
+						close(started)
+						<-release
+						used = 10
+					}
+					if a.UID == other && otherCalls.Add(1) == 1 {
+						close(otherStarted)
+					}
+					return pool.QuotaInfo{Known: true, MonthlyLimit: 100, MonthlyUsed: used}
+				}}})
+				pc.Scheduler = sch
+			})
+			p.SyncAccounts([]*auth.Account{{UID: uid}, {UID: other}})
+			ctx := t.Context()
+			batchDone := make(chan int, 1)
+			go func() { batchDone <- sch.RefreshAllQuotas(ctx) }()
+			for _, barrier := range []<-chan struct{}{started, otherStarted} {
+				select {
+				case <-barrier:
+				case <-time.After(5 * time.Second):
+					t.Fatal("scheduled batch did not start both accounts")
+				}
+			}
+			manualDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				manualDone <- doPanelReq(pn, http.MethodPost, path, "localhost", "127.0.0.1:1234", testAdminKey, nil)
+			}()
+			select {
+			case w := <-manualDone:
+				var body struct {
+					OK        bool
+					Quota     pool.QuotaInfo
+					Refreshed int
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); w.Code != http.StatusOK || err != nil {
+					t.Fatalf("manual refresh response: %d %s (%v)", w.Code, w.Body, err)
+				}
+				if path == "/panel/api/accounts/refresh-quotas" {
+					if body.Refreshed != 2 {
+						t.Errorf("manual batch refreshed %d accounts, want 2", body.Refreshed)
+					}
+				} else if !body.OK || body.Quota.MonthlyUsed != 90 {
+					t.Errorf("manual account quota: %s", w.Body)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("manual refresh waited for the scheduled query")
+			}
+			unblock()
+			select {
+			case n := <-batchDone:
+				// In the bulk case the manual batch may also supersede the other account.
+				if n > 1 || (path != "/panel/api/accounts/refresh-quotas" && n != 1) {
+					t.Errorf("scheduled batch counted %d commits including a superseded query", n)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("scheduled batch did not finish")
+			}
+			if q, _ := p.QuotaOf(uid); q.MonthlyUsed != 90 {
+				t.Errorf("scheduled query overwrote the manual refresh: %+v", q)
+			}
+		})
+	}
 }
 
 func TestPanelHostHeaderGuard(t *testing.T) {

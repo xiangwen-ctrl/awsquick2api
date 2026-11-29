@@ -146,7 +146,11 @@ type entry struct {
 	usedSeq  uint64
 	lastUsed time.Time
 
-	quota QuotaInfo
+	quota         QuotaInfo
+	quotaIssued   uint64
+	quotaApplied  uint64
+	quotaFailed   bool
+	advancedProbe quotaAdvancedProbe
 
 	totalReqs   int64
 	totalTokens int64
@@ -407,32 +411,31 @@ func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64, pe
 // UpdateQuota replaces the cached quota snapshot for uid. AdvancedEnabled is taken
 // from q only when it is authoritative (q.AdvancedKnown, or a positive q.AdvancedEnabled);
 // otherwise the previous value is kept.
+// Use CommitQuotaQuery for upstream refresh results.
 func (p *Pool) UpdateQuota(uid string, q QuotaInfo) {
-	p.UpdateQuotaForCredential(uid, 0, q)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[uid]; e != nil {
+		p.updateQuotaLocked(e, q)
+	}
 }
 
-// UpdateQuotaForCredential applies a quota snapshot only to the queried credential
-// revision. A zero revision is reserved for callers with an authoritative snapshot.
-func (p *Pool) UpdateQuotaForCredential(uid string, revision uint64, q QuotaInfo) {
+func (p *Pool) updateQuotaLocked(e *entry, q QuotaInfo) {
 	q.UnavailableReason = quotaUnavailableReason(q.UnavailableReason)
-	p.mu.Lock()
-	if e := p.byUID[uid]; e != nil && (revision == 0 || e.credentialVersion == revision) {
-		switch {
-		case q.AdvancedEnabled:
-			q.AdvancedKnown = true
-		case !q.AdvancedKnown:
-			q.AdvancedEnabled = e.quota.AdvancedEnabled
-			q.AdvancedKnown = e.quota.AdvancedKnown
-		}
-		e.quota = q
-		if q.Known && !q.IsExhausted() && e.cooldownReason == "quota_exhausted" {
-			e.cooldownUntil = time.Time{}
-			e.cooldownReason = ""
-		}
-		p.dirtyGen++
-		p.signalWaitersLocked()
+	switch {
+	case q.AdvancedEnabled:
+		q.AdvancedKnown = true
+	case !q.AdvancedKnown:
+		q.AdvancedEnabled = e.quota.AdvancedEnabled
+		q.AdvancedKnown = e.quota.AdvancedKnown
 	}
-	p.mu.Unlock()
+	e.quota = q
+	if q.Known && !q.IsExhausted() && e.cooldownReason == "quota_exhausted" {
+		e.cooldownUntil = time.Time{}
+		e.cooldownReason = ""
+	}
+	p.dirtyGen++
+	p.signalWaitersLocked()
 }
 
 const (
@@ -451,26 +454,22 @@ func quotaUnavailableReason(reason string) string {
 }
 
 // MarkQuotaError records a transient quota-fetch failure for uid without discarding
-// the last cached quota snapshot; only UnavailableReason is set.
+// the last cached quota snapshot.
+// Use CommitQuotaQuery for upstream refresh failures.
 func (p *Pool) MarkQuotaError(uid, reason string) {
-	p.markQuotaError(uid, 0, quotaUnavailableReason(reason))
-}
-
-// MarkQuotaErrorForCredential records a refresh failure for the queried revision.
-func (p *Pool) MarkQuotaErrorForCredential(uid string, revision uint64) {
-	p.markQuotaError(uid, revision, QuotaRefreshFailed)
-}
-
-func (p *Pool) markQuotaError(uid string, revision uint64, reason string) {
 	p.mu.Lock()
-	if e := p.byUID[uid]; e != nil && (revision == 0 || e.credentialVersion == revision) {
-		if !e.quota.Known && e.quota.UpdatedAt == 0 {
-			e.quota.UpdatedAt = time.Now().UnixMilli()
-		}
-		e.quota.UnavailableReason = reason
-		p.dirtyGen++
+	defer p.mu.Unlock()
+	if e := p.byUID[uid]; e != nil {
+		p.markQuotaErrorLocked(e, quotaUnavailableReason(reason))
 	}
-	p.mu.Unlock()
+}
+
+func (p *Pool) markQuotaErrorLocked(e *entry, reason string) {
+	if !e.quota.Known && e.quota.UpdatedAt == 0 {
+		e.quota.UpdatedAt = time.Now().UnixMilli()
+	}
+	e.quota.UnavailableReason = reason
+	p.dirtyGen++
 }
 
 // QuotaOf returns the cached quota snapshot for uid.

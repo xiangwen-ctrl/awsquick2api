@@ -153,15 +153,15 @@ func (s *Scheduler) RefreshOneToken(ctx context.Context, uid string) error {
 }
 
 func (s *Scheduler) RefreshOneTokenIfStale(ctx context.Context, uid, staleAccessToken string) error {
-	return s.refreshTokenIfStale(ctx, uid, staleAccessToken, nil)
+	return s.refreshTokenIfStale(ctx, uid, staleAccessToken, nil, nil)
 }
 
 // RefreshLeaseTokenIfStale refreshes credentials only for the entry acquired by the request.
 func (s *Scheduler) RefreshLeaseTokenIfStale(ctx context.Context, lease *pool.Lease, staleAccessToken string) error {
-	return s.refreshTokenIfStale(ctx, lease.UID(), staleAccessToken, lease)
+	return s.refreshTokenIfStale(ctx, lease.UID(), staleAccessToken, lease, nil)
 }
 
-func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessToken string, lease *pool.Lease) error {
+func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessToken string, lease *pool.Lease, quotaTarget *pool.QuotaTarget) error {
 	s.mu.RLock()
 	p := s.cfg.Pool
 	up := s.cfg.Upstream
@@ -179,26 +179,32 @@ func (s *Scheduler) refreshTokenIfStale(ctx context.Context, uid, staleAccessTok
 			return err
 		}
 		var flushErr error
-		if lease == nil {
-			_, flushErr = store.FlushPending(uid)
-		} else {
+		switch {
+		case quotaTarget != nil:
+			_, flushErr = store.FlushPendingForQuota(*quotaTarget)
+		case lease != nil:
 			_, flushErr = store.FlushPendingForLease(lease)
+		default:
+			_, flushErr = store.FlushPending(uid)
 		}
 		if flushErr != nil {
 			return flushErr
 		}
 		var acct *auth.Account
 		var version uint64
-		if lease != nil {
+		switch {
+		case quotaTarget != nil:
+			acct, version = p.CredentialSnapshotForQuota(*quotaTarget)
+		case lease != nil:
 			acct, version = p.CredentialSnapshotForLease(lease)
-			if acct == nil {
-				return nil
-			}
-		} else {
+		default:
 			acct, version = p.CredentialSnapshot(uid)
 			if acct == nil {
 				return fmt.Errorf("account %q not found", uid)
 			}
+		}
+		if acct == nil {
+			return nil
 		}
 		if staleAccessToken != "" && acct.AccessToken != staleAccessToken {
 			return nil
@@ -333,47 +339,64 @@ func (s *Scheduler) dueForRefresh(accts []*auth.Account, now time.Time, adv time
 	return due
 }
 
+var (
+	errQuotaAccountChanged   = errors.New("account removed or credentials changed during quota refresh")
+	errSupersededQuotaFailed = errors.New("a newer quota refresh failed")
+)
+
 func (s *Scheduler) RefreshOneQuota(ctx context.Context, uid string) (pool.QuotaInfo, error) {
+	q, _, err := s.refreshOneQuota(ctx, uid)
+	return q, err
+}
+
+// refreshOneQuota reports whether this call successfully updated the pool.
+func (s *Scheduler) refreshOneQuota(ctx context.Context, uid string) (pool.QuotaInfo, bool, error) {
 	s.mu.RLock()
 	p := s.cfg.Pool
 	up := s.cfg.Upstream
 	s.mu.RUnlock()
 	if p == nil || up == nil {
-		return pool.QuotaInfo{}, fmt.Errorf("scheduler not initialized")
+		return pool.QuotaInfo{}, false, fmt.Errorf("scheduler not initialized")
 	}
 
-	acct, revision := p.CredentialSnapshot(uid)
+	target, acct := p.SnapshotQuotaTarget(uid)
 	if acct == nil {
-		return pool.QuotaInfo{}, fmt.Errorf("account %q not found", uid)
+		return pool.QuotaInfo{}, false, fmt.Errorf("account %q not found", uid)
 	}
 	if acct.NeedsRefresh(time.Now(), 2*time.Minute) {
-		_ = s.RefreshOneTokenIfStale(ctx, uid, acct.AccessToken)
-		acct, revision = p.CredentialSnapshot(uid)
-		if acct == nil {
-			return pool.QuotaInfo{}, fmt.Errorf("account %q not found", uid)
-		}
+		_ = s.refreshTokenIfStale(ctx, uid, acct.AccessToken, nil, &target)
+	}
+	if err := ctx.Err(); err != nil {
+		return pool.QuotaInfo{}, false, err
+	}
+	acct, query := p.BeginQuotaQuery(target)
+	if acct == nil {
+		return pool.QuotaInfo{}, false, errQuotaAccountChanged
 	}
 	q, err := up.GetQuota(ctx, acct)
-	if err != nil {
-		// Transient failure: keep the cached quota instead of zeroing it and only
-		// record a local reason code.
-		p.MarkQuotaErrorForCredential(uid, revision)
-		cached, _ := p.QuotaOf(uid)
-		return cached, err
+	result := pool.QuotaResult{Quota: q, Failed: err != nil}
+	if err == nil {
+		result.UseCachedAdvanced = p.HasCachedQuotaAdvanced(query, time.Now())
+		if !result.UseCachedAdvanced {
+			if adv, advErr := up.CheckAdvanced(ctx, acct); advErr == nil {
+				result.Quota.AdvancedEnabled = adv
+				result.AdvancedCheckedAt = time.Now()
+			}
+		}
 	}
-	if adv, aerr := up.CheckAdvanced(ctx, acct); aerr == nil {
-		q.AdvancedEnabled = adv
-		q.AdvancedKnown = true
+	committed := p.CommitQuotaQuery(query, result)
+	switch {
+	case !committed.Current:
+		return pool.QuotaInfo{}, false, errQuotaAccountChanged
+	case !committed.Applied && committed.Failed:
+		return committed.Quota, false, errSupersededQuotaFailed
+	case !committed.Applied:
+		return committed.Quota, false, nil
+	case err != nil:
+		return committed.Quota, false, err
 	}
-	// On CheckAdvanced failure q.AdvancedKnown stays as GetQuota reported it, so the
-	// pool keeps its last authoritative AdvancedEnabled value.
-	p.UpdateQuotaForCredential(uid, revision, q)
 	_ = p.Flush()
-	stored, ok := p.QuotaOf(uid)
-	if !ok {
-		stored = q
-	}
-	return stored, nil
+	return committed.Quota, true, nil
 }
 
 func (s *Scheduler) RefreshAllQuotas(ctx context.Context) int {
@@ -401,10 +424,12 @@ func (s *Scheduler) RefreshAllQuotas(ctx context.Context) int {
 			defer func() { <-sem }()
 			actx, cancel := context.WithTimeout(ctx, perAccountTimeout)
 			defer cancel()
-			if _, err := s.RefreshOneQuota(actx, uid); err != nil {
-				log.Printf("WARN: [scheduler] quota refresh failed account_ref=%s reason=%s", s.cfg.AccountRefs.Ref(uid), maintenanceErrorCode(err))
-			} else {
+			_, refreshed, err := s.refreshOneQuota(actx, uid)
+			switch {
+			case refreshed:
 				okCount.Add(1)
+			case err != nil && !errors.Is(err, errQuotaAccountChanged) && !errors.Is(err, errSupersededQuotaFailed):
+				log.Printf("WARN: [scheduler] quota refresh failed account_ref=%s reason=%s", s.cfg.AccountRefs.Ref(uid), maintenanceErrorCode(err))
 			}
 		}(a.UID)
 	}
