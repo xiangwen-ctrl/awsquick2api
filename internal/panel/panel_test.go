@@ -554,6 +554,62 @@ func TestPanelQuickConfigPatchesCurrentConfig(t *testing.T) {
 	}
 }
 
+func TestPanelQuickConfigResponseOmitsCredentials(t *testing.T) {
+	pn, _, _ := newHardeningPanel(t, func(c *Config) {
+		save := c.SaveConfig
+		c.SaveConfig = func(raw []byte) (SaveConfigResult, error) {
+			_, err := save(raw)
+			return SaveConfigResult{
+				RestartRequired:   []string{"listen"},
+				EffectiveAPIKey:   "qk_fixture",
+				EffectiveAdminKey: "qka_fixture",
+				EnvOverrides:      []string{"AWSQUICK_LISTEN"},
+			}, err
+		}
+	})
+	patch := json.RawMessage(`{"pool":{"max_rotate":7}}`)
+	w := doPanelReq(pn, http.MethodPatch, "/panel/api/config", "localhost", "", testAdminKey, patch)
+	if w.Code != http.StatusOK {
+		t.Fatalf("quick save: want 200, got %d", w.Code)
+	}
+	var response map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"effective_api_key", "effective_admin_key"} {
+		if _, exists := response[key]; exists {
+			t.Errorf("quick save response contains %s", key)
+		}
+	}
+	if string(response["ok"]) != "true" || string(response["restart_required"]) != `["listen"]` || string(response["env_overrides"]) != `["AWSQUICK_LISTEN"]` {
+		t.Fatal("quick save response lost save metadata")
+	}
+}
+
+func TestPanelQuickConfigChecksCurrentAdminKeyBeforeSave(t *testing.T) {
+	pn, mc, _ := newHardeningPanel(t, nil)
+	const path = "/panel/api/config"
+	patch := json.RawMessage(`{"pool":{"max_rotate":7}}`)
+	initial := mc.get()
+	rotated := *initial
+	rotated.AdminKey = "qka_rotated_fixture"
+	pn.cfg.Live.UpdateFrom(&rotated)
+
+	// Exercise the write boundary for a request admitted with the previous key.
+	r := httptest.NewRequest(http.MethodPatch, path, bytes.NewReader(patch))
+	r.Header.Set("Authorization", "Bearer "+initial.AdminKey)
+	w := httptest.NewRecorder()
+	pn.handleQuickConfigSave(w, r)
+	if w.Code != http.StatusUnauthorized || mc.get().Pool.MaxRotate != initial.Pool.MaxRotate {
+		t.Fatalf("previous admin key reached config save: status %d", w.Code)
+	}
+
+	w = doPanelReq(pn, http.MethodPatch, path, "localhost", "", rotated.AdminKey, patch)
+	if w.Code != http.StatusOK || mc.get().Pool.MaxRotate != 7 {
+		t.Fatalf("current admin key could not save: status %d", w.Code)
+	}
+}
+
 func TestPanelModelRenameSyncsConfig(t *testing.T) {
 	pn, mc, _ := newHardeningPanel(t, nil)
 	cat := pn.cfg.Upstream.GetCatalog()

@@ -190,12 +190,16 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mux.ServeHTTP(w, r)
 }
 
+func (p *Panel) currentAdminKey() string {
+	if p.cfg.Live == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.cfg.Live.Load().AdminKey)
+}
+
 func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := ""
-		if p.cfg.Live != nil {
-			key = strings.TrimSpace(p.cfg.Live.Load().AdminKey)
-		}
+		key := p.currentAdminKey()
 		if !config.ValidAdminKey(key) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "panel disabled: set a valid admin_key"})
 			return
@@ -1150,12 +1154,33 @@ func (p *Panel) handleQuickConfigSave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	res, err := p.patchConfig(patch)
+	res, status, err := p.saveQuickConfig(r, patch)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
-	writeConfigSaveResult(w, res)
+	writeJSON(w, status, map[string]any{
+		"ok":               true,
+		"restart_required": res.RestartRequired,
+		"env_overrides":    res.EnvOverrides,
+	})
+}
+
+func (p *Panel) saveQuickConfig(r *http.Request, patch map[string]any) (SaveConfigResult, int, error) {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+
+	// Key rotation and this write share saveMu. Recheck the live key after
+	// acquiring the lock because the request may have been admitted earlier.
+	key := p.currentAdminKey()
+	if !config.ValidAdminKey(key) || !httpauth.VerifyBearer(r, key) {
+		return SaveConfigResult{}, http.StatusUnauthorized, errors.New("unauthorized: valid admin_key required")
+	}
+	res, err := p.patchConfigLocked(patch)
+	if err != nil {
+		return SaveConfigResult{}, http.StatusBadRequest, err
+	}
+	return res, http.StatusOK, nil
 }
 
 func readConfigWriteBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -1221,6 +1246,10 @@ func writeConfigSaveResult(w http.ResponseWriter, res SaveConfigResult) {
 func (p *Panel) patchConfig(patch map[string]any) (SaveConfigResult, error) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
+	return p.patchConfigLocked(patch)
+}
+
+func (p *Panel) patchConfigLocked(patch map[string]any) (SaveConfigResult, error) {
 	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
 		return SaveConfigResult{}, errors.New("config save unavailable")
 	}
