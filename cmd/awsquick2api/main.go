@@ -445,7 +445,7 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 	finishShutdown := func() {
 		closeCallbacks()
 		cancelSch()
-		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		flushCtx, cancel := context.WithTimeout(context.Background(), shutdownPersistenceBudget)
 		defer cancel()
 		credentials := pool.CredentialStore{Pool: p, Dir: cfg.AuthDir, Vault: vault}
 		requests.flushOnShutdown(flushCtx, func() {
@@ -491,43 +491,6 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 	log.Printf("awsquick2api exited cleanly")
 	rec.Close()
 	return nil
-}
-
-func flushShutdownState(ctx context.Context, waitForWriters func(), credentials pool.CredentialStore, keyStore *apikeys.Store) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		waitForWriters()
-		for _, uid := range credentials.PendingUIDs() {
-			if ctx.Err() != nil {
-				return
-			}
-			_, _ = credentials.FlushPending(uid)
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if err := keyStore.Flush(); err != nil {
-			log.Printf("WARN: api keys flush on shutdown: %v", err)
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if err := credentials.Pool.Flush(); err != nil {
-			log.Printf("WARN: pool flush on shutdown: %v", err)
-		}
-	}()
-	// File writes and the waits for existing writers can block in the OS.
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-	if ctx.Err() != nil {
-		log.Printf("WARN: shutdown persistence timed out; HTTP requests, credential writers or state flushes may still be active")
-	}
-	if remaining := len(credentials.PendingUIDs()); remaining > 0 {
-		log.Printf("WARN: shutdown could not persist credentials for %d account(s)", remaining)
-	}
 }
 
 func loadConfigOrEnvDefaults(absCfgPath string) (*config.Config, error) {

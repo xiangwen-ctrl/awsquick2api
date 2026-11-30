@@ -320,9 +320,8 @@ func TestFlushShutdownStateHasDeadline(t *testing.T) {
 		if elapsed := time.Since(start); elapsed != time.Second {
 			t.Errorf("shutdown returned in %s, want the one-second timeout", elapsed)
 		}
-		if !strings.Contains(logs.String(), "shutdown persistence timed out") ||
-			!strings.Contains(logs.String(), "could not persist credentials for 1 account(s)") {
-			t.Errorf("missing shutdown timeout or pending count: %s", logs.String())
+		if !strings.Contains(logs.String(), "shutdown persistence timed out; pending credentials or usage may remain unsaved") {
+			t.Errorf("missing shutdown timeout and persistence warning: %s", logs.String())
 		}
 		unblock()
 		synctest.Wait()
