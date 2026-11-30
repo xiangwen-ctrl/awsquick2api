@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -573,6 +574,80 @@ func TestAnthropicStructuredOutput(t *testing.T) {
 	parsed := upstream.ParseResponseFormat(req.ResponseFormat)
 	if req.ThinkingEffort != "medium" || parsed.Type != "json_schema" || !parsed.Strict || !strings.Contains(upstream.BuildResponseFormatPrompt(parsed), `"answer"`) {
 		t.Fatalf("effort or schema lost in request mapping: %+v, %+v", req, parsed)
+	}
+}
+
+func TestResponseSchemaStringFormatsByProtocol(t *testing.T) {
+	const validDate = "2026-02-28"
+	const validUUID = "902ae674-7a92-47b5-9bc0-6572556d36e9"
+	const badDate = "2026-02-30"
+	const badUUID = "not-a-uuid"
+	mock, _ := newMockQuick(t, "", func(send func(map[string]any), prompt string) {
+		date, uuid := validDate, validUUID
+		if strings.Contains(prompt, "bad date") {
+			date = badDate
+		}
+		if strings.Contains(prompt, "bad uuid") {
+			uuid = badUUID
+		}
+		text := fmt.Sprintf(`{"date":%q,"id":%q}`, date, uuid)
+		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": text}})
+		completeTurn(send)
+	})
+	g := newTestGateway(t, mock.URL, "good_token", 2, nil)
+	schema := json.RawMessage(`{"type":"object","properties":{"date":{"type":"string","format":"date"},"id":{"type":"string","format":"uuid"}},"required":["date","id"],"additionalProperties":false}`)
+	for _, proto := range []struct {
+		path, end     string
+		assertFormats bool
+	}{
+		{"/v1/messages", "event: message_stop", true},
+		{"/v1/chat/completions", "data: [DONE]", false},
+		{"/v1/responses", "event: response.completed", false},
+	} {
+		for _, sample := range []struct{ prompt, date, uuid string }{
+			{"valid formats", validDate, validUUID},
+			{"bad date", badDate, validUUID},
+			{"bad uuid", validDate, badUUID},
+		} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/stream=%t", proto.path, sample.prompt, stream), func(t *testing.T) {
+					req := map[string]any{"model": "amazon-smart", "stream": stream}
+					if proto.path == "/v1/responses" {
+						req["input"] = sample.prompt
+					} else {
+						req["messages"] = []map[string]any{{"role": "user", "content": sample.prompt}}
+						req["max_tokens"] = 256
+					}
+					switch proto.path {
+					case "/v1/messages":
+						req["output_config"] = map[string]any{"format": map[string]any{"type": "json_schema", "schema": schema}}
+					case "/v1/chat/completions":
+						req["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "answer", "strict": true, "schema": schema}}
+					case "/v1/responses":
+						req["text"] = map[string]any{"format": map[string]any{"type": "json_schema", "name": "answer", "strict": true, "schema": schema}}
+					}
+					raw, err := json.Marshal(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					w := postJSON(g.h, proto.path, string(raw))
+					body := w.Body.String()
+					if proto.assertFormats && sample.prompt != "valid formats" {
+						if w.Code != http.StatusBadGateway || !strings.Contains(body, "invalid response") ||
+							strings.Contains(body, "event: message_start") || strings.Contains(body, badDate) || strings.Contains(body, badUUID) {
+							t.Fatalf("format violation must return 502 before sending output: %d %s", w.Code, body)
+						}
+						return
+					}
+					if w.Code != http.StatusOK || !strings.Contains(body, sample.date) || !strings.Contains(body, sample.uuid) {
+						t.Fatalf("expected accepted structured reply: %d %s", w.Code, body)
+					}
+					if stream && !strings.Contains(body, proto.end) {
+						t.Fatalf("missing stream terminator: %s", body)
+					}
+				})
+			}
+		}
 	}
 }
 

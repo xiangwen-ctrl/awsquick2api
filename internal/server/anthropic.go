@@ -643,6 +643,7 @@ func anthropicToChatRequest(body map[string]any, headers http.Header) (upstream.
 		ToolChoice:        toolChoice,
 		ParallelToolCalls: parallelPtr,
 		ResponseFormat:    responseFormat,
+		AssertFormats:     responseFormat != nil,
 		WebSearch:         webSearchPtr,
 		ConversationID:    convID,
 	}, nil

@@ -34,6 +34,7 @@ type ChatRequest struct {
 	ToolChoice        any
 	ParallelToolCalls *bool
 	ResponseFormat    any
+	AssertFormats     bool // assert string formats in a strict response schema
 	WebSearch         *bool
 	ConversationID    string
 	ThreadSession     string // gateway-authenticated binding for the explicit conversation
@@ -110,7 +111,7 @@ func prepareTurn(req ChatRequest, cfg config.UpstreamConfig) (*preparedTurn, err
 		parallel = *req.ParallelToolCalls
 	}
 	respFmt := ParseResponseFormat(req.ResponseFormat)
-	validateSchema, err := compileResponseSchema(respFmt)
+	validateSchema, err := compileResponseSchema(respFmt, req.AssertFormats)
 	if err != nil {
 		return nil, err
 	}

@@ -14,7 +14,7 @@ func (localSchemaLoader) Load(string) (any, error) {
 	return nil, errors.New("external schema references are unavailable")
 }
 
-func compileResponseSchema(format ResponseFormat) (func(any) error, error) {
+func compileResponseSchema(format ResponseFormat, assertFormats bool) (func(any) error, error) {
 	if format.Type != "json_schema" || !format.Strict {
 		return nil, nil
 	}
@@ -25,6 +25,9 @@ func compileResponseSchema(format ResponseFormat) (func(any) error, error) {
 	const root = "urn:awsquick2api:response-schema"
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
+	if assertFormats {
+		compiler.AssertFormat()
+	}
 	compiler.UseLoader(localSchemaLoader{})
 	if err := compiler.AddResource(root, format.Schema); err != nil {
 		return nil, invalid
