@@ -2,8 +2,10 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -180,6 +182,66 @@ func TestScopedQuotaSuccessfulUsageAcrossProtocols(t *testing.T) {
 				assertScopedUsage(t, g, 1, 13)
 			})
 		}
+	}
+}
+
+type sseOutputFailureRecorder struct {
+	deadlineRecorder
+	marker string
+	failed bool
+}
+
+func (w *sseOutputFailureRecorder) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.marker)) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.deadlineRecorder.Write(p)
+}
+
+func TestCompletedSSEUsageSurvivesFinalOutputWriteFailure(t *testing.T) {
+	const marker = "final-settled-output"
+	// Structured output is emitted only after the upstream turn finishes.
+	formats := map[string]string{
+		"/v1/chat/completions": `"response_format":{"type":"json_object"}`,
+		"/v1/messages":         `"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}`,
+		"/v1/responses":        `"text":{"format":{"type":"json_object"}}`,
+	}
+
+	for _, p := range quotaProtocols {
+		t.Run(p.path, func(t *testing.T) {
+			mock, hits := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+				sendQuotaEvent(send, "text_delta", map[string]any{"delta": fmt.Sprintf(`{"result":%q}`, marker)})
+				completeTurn(send)
+			})
+			g, key := scopedQuotaGateway(t, mock.URL, 1, 100)
+			body := fmt.Sprintf(`{"model":"amazon-fast","stream":true,%q:20,%s,%s}`,
+				p.outputLimit, fmt.Sprintf(p.input, "hi"), formats[p.path])
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, p.path, strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+key)
+			r.Header.Set("x-api-key", key)
+			w := &sseOutputFailureRecorder{deadlineRecorder: deadlineRecorder{httptest.NewRecorder()}, marker: marker}
+			g.h.ServeHTTP(w, r)
+
+			if !w.failed || w.Code != http.StatusOK || strings.Contains(w.Body.String(), p.success) {
+				t.Fatalf("expected the completed text write to fail before the stream terminator: %d %s", w.Code, w.Body.String())
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("upstream attempts = %d, want 1", hits.Load())
+			}
+			logs := g.h.cfg.ReqLog.Recent(1)
+			if len(logs) != 1 || logs[0].Status != 499 || logs[0].ErrorCode != "client_canceled" {
+				t.Fatalf("expected the downstream write to be recorded as canceled, got %+v", logs)
+			}
+			assertScopedUsage(t, g, 1, 8)
+			account := g.pool.Snapshot()[0]
+			if account.InFlight != 0 || !account.Healthy {
+				t.Fatalf("expected a healthy account with its lease released, got %+v", account)
+			}
+			if account.TotalReqs != 1 || account.TotalTokens != 8 {
+				t.Fatalf("pool usage: requests=%d tokens=%d, want 1 request and 8 tokens", account.TotalReqs, account.TotalTokens)
+			}
+		})
 	}
 }
 

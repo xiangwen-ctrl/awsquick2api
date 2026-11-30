@@ -813,7 +813,10 @@ func (h *Handler) runChatTurn(
 
 				hasOutput := strings.TrimSpace(res.Text) != "" || len(res.ToolCalls) > 0
 				if cerr == nil && hasOutput {
+					// A failed downstream write can cancel the stream after
+					// upstream has already completed and reported its usage.
 					countRequest = true
+					lease.MarkSuccess(res.Usage.TotalTokens)
 					if ctx.Err() == nil && req.Stream && !wasCommitted && onStartStream != nil {
 						streamMu.Lock()
 						commitStreamLocked()
@@ -844,7 +847,6 @@ func (h *Handler) runChatTurn(
 				}
 
 				if cerr == nil {
-					lease.MarkSuccess(res.Usage.TotalTokens)
 					if h.cfg.Session != nil && sessKey != "" {
 						h.cfg.Session.Bind(sessKey, acct.UID, req.ConversationID)
 					}
