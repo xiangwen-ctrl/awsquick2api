@@ -1,12 +1,7 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "../internal/panel/web/app.js"), "utf8");
-
-test("the config tab preserves stale drafts and sends only edited quick settings", async () => {
+test("the config tab preserves stale drafts and sends only edited quick settings", async (t) => {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) {
@@ -39,7 +34,7 @@ test("the config tab preserves stale drafts and sends only edited quick settings
     status,
     headers: { ETag: '"' + revision + '"' },
   });
-  vm.runInNewContext(source, {
+  const browserGlobals = {
     document: {
       getElementById: element,
       querySelectorAll: (selector) => selector === ".nav-item" ? [nav] : [],
@@ -69,7 +64,20 @@ test("the config tab preserves stale drafts and sends only edited quick settings
       revision++;
       return response({ ok: true });
     },
-  });
+  };
+
+  for (const [name, value] of Object.entries(browserGlobals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+    t.after(() => {
+      if (original) {
+        Object.defineProperty(globalThis, name, original);
+      } else {
+        delete globalThis[name];
+      }
+    });
+  }
+  require("../internal/panel/web/app.js");
 
   nav.click();
   await new Promise(setImmediate);
