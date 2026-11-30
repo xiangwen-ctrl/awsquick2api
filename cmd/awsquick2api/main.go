@@ -383,9 +383,10 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 		keyStore.RunPeriodicFlush(schCtx, 0)
 	}()
 
+	requests := &shutdownHTTPHandler{next: gw}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           gw,
+		Handler:           requests,
 		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 		ReadHeaderTimeout: 30 * time.Second,
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutSeconds) * time.Second,
@@ -439,15 +440,15 @@ func run(showGUIError *bool, logFileHint *string, closeLog *func()) error {
 	log.Printf("Endpoints : /v1/chat/completions | /v1/messages | /v1/responses | /v1/models")
 	log.Printf("================================================================")
 
-	// After HTTP drain, stop callbacks and credential writers before persisting
-	// pending credentials, API-key usage and pool state.
+	// After HTTP drain, stop callbacks and wait for request and background
+	// accounting before persisting credentials, API-key usage and pool state.
 	finishShutdown := func() {
 		closeCallbacks()
 		cancelSch()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		credentials := pool.CredentialStore{Pool: p, Dir: cfg.AuthDir, Vault: vault}
-		flushShutdownState(flushCtx, func() {
+		requests.flushOnShutdown(flushCtx, func() {
 			sch.StopTokenRefreshes()
 			bgWG.Wait()
 		}, credentials, keyStore)
@@ -522,7 +523,7 @@ func flushShutdownState(ctx context.Context, waitForWriters func(), credentials 
 	case <-ctx.Done():
 	}
 	if ctx.Err() != nil {
-		log.Printf("WARN: shutdown persistence timed out; credential writers or state flushes may still be active")
+		log.Printf("WARN: shutdown persistence timed out; HTTP requests, credential writers or state flushes may still be active")
 	}
 	if remaining := len(credentials.PendingUIDs()); remaining > 0 {
 		log.Printf("WARN: shutdown could not persist credentials for %d account(s)", remaining)
