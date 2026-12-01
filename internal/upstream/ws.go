@@ -303,6 +303,22 @@ const (
 	maxChunkBytes      = maxEventStreamFrame
 )
 
+func (c *Client) wsDialer(cfg config.UpstreamConfig, dialFn dialContextFunc) websocket.Dialer {
+	dialer := websocket.Dialer{
+		HandshakeTimeout: time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: c.tlsSessions,
+		},
+		ReadBufferSize:  64 * 1024,
+		WriteBufferSize: 64 * 1024,
+	}
+	if dialFn != nil {
+		dialer.NetDialContext = dialFn
+	}
+	return dialer
+}
+
 func (c *Client) executeWSTurn(
 	ctx context.Context,
 	acct *auth.Account,
@@ -317,21 +333,11 @@ func (c *Client) executeWSTurn(
 		return ChatResult{}, err
 	}
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-		ReadBufferSize:  64 * 1024,
-		WriteBufferSize: 64 * 1024,
-	}
 	_, dialFn, derr := c.transportAndDialer()
 	if derr != nil {
 		return ChatResult{}, &UpstreamError{Kind: ErrKindTransport, StatusCode: 502, Message: "代理配置无效: " + derr.Error()}
 	}
-	if dialFn != nil {
-		dialer.NetDialContext = dialFn
-	}
+	dialer := c.wsDialer(cfg, dialFn)
 
 	reqTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	if reqTimeout <= 0 {

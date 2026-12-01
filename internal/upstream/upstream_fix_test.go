@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -874,5 +875,21 @@ func TestRateLimitSkipsStaleThreadRetryAndNonStreamSkipsLiveOutput(t *testing.T)
 	}
 	if count() != 2 {
 		t.Fatalf("rate-limited resumed thread must not retry on fresh thread, got %d upstream attempts", count())
+	}
+}
+
+func TestClientWSDialerEnablesTLSSessionCache(t *testing.T) {
+	cfg := config.Default().Upstream
+	c := NewClient(cfg, nil)
+	d1 := c.wsDialer(cfg, nil)
+	d2 := c.wsDialer(cfg, nil)
+	if d1.TLSClientConfig == nil || d1.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("unexpected TLS config: %+v", d1.TLSClientConfig)
+	}
+	if d1.TLSClientConfig.ClientSessionCache == nil {
+		t.Fatal("expected non-nil TLS ClientSessionCache on WS dialer")
+	}
+	if d1.TLSClientConfig.ClientSessionCache != d2.TLSClientConfig.ClientSessionCache {
+		t.Fatal("expected WS dialers from same Client to share TLS ClientSessionCache")
 	}
 }

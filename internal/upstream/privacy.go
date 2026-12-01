@@ -973,7 +973,10 @@ func runesEqual(a, b []rune) bool {
 
 const (
 	defaultStreamBaseTail = 48
-	maxStreamHoldRunes    = 256
+	// cjkStreamBaseTail keeps pure non-ASCII (e.g. CJK) streams low-latency when
+	// no ASCII character in the tail can start an email or encoded span.
+	cjkStreamBaseTail  = 8
+	maxStreamHoldRunes = 256
 	// strictStreamHoldRunes lets strict mode keep a whole contiguous token
 	// (base64/hex/URL; scrubEncodedSpans decodes up to 2048 chars) buffered so
 	// streamed redaction matches one-shot Scrub.
@@ -990,29 +993,49 @@ type privacyStreamRedactor struct {
 	policy        *accountPrivacyPolicy
 	baseTailRunes int
 	holdRunes     int
+	literalRunes  [][]rune
 	buf           string
 	emit          func(string)
 }
 
 func newPrivacyPolicyStreamRedactor(policy *accountPrivacyPolicy, emit func(string)) *privacyStreamRedactor {
 	baseTail := 0
+	var literalRunes [][]rune
 	if policy != nil && policy.active() {
 		if policy.maxSecretLen > 1 {
-			baseTail = policy.maxSecretLen - 1
+			baseTail = min(policy.maxSecretLen-1, defaultStreamBaseTail)
 		}
 		if policy.strict && baseTail < defaultStreamBaseTail {
 			baseTail = defaultStreamBaseTail
+		}
+		if len(policy.literals) > 0 {
+			literalRunes = make([][]rune, 0, len(policy.literals))
+			for _, lit := range policy.literals {
+				rs := []rune(lit.text)
+				if len(rs) < 2 {
+					continue
+				}
+				folded := make([]rune, len(rs))
+				for i, r := range rs {
+					folded[i] = foldRuneLower(r)
+				}
+				literalRunes = append(literalRunes, folded)
+			}
 		}
 	}
 	hold := maxStreamHoldRunes
 	if policy != nil && policy.strict {
 		hold = strictStreamHoldRunes
 	}
+	if policy != nil && policy.maxSecretLen > 0 {
+		hold = max(hold, 2*policy.maxSecretLen+16)
+	}
 	hold = max(hold, 2*baseTail+16)
 	return &privacyStreamRedactor{
 		policy:        policy,
 		baseTailRunes: baseTail,
 		holdRunes:     hold,
+		literalRunes:  literalRunes,
 		emit:          emit,
 	}
 }
@@ -1060,17 +1083,27 @@ func (r *privacyStreamRedactor) Push(delta string) {
 
 func (r *privacyStreamRedactor) computeSafeFlushCount(runes []rune) int {
 	n := len(runes)
-	if n <= r.baseTailRunes {
+	tailKeep := r.baseTailRunes
+	if r.policy.strict && tailKeep > cjkStreamBaseTail && !tailHasASCIIEmailOrEncodeStarter(runes, tailKeep) {
+		tailKeep = cjkStreamBaseTail
+	}
+	if n <= tailKeep {
 		return 0
 	}
-	safeEnd := n - r.baseTailRunes
+	safeEnd := n - tailKeep
 	minSafeEnd := 0
 	if n > r.holdRunes {
 		minSafeEnd = n - r.holdRunes
 	}
 
+	// Never prematurely flush an in-progress prefix of any literal secret (including
+	// long ARNs whose length exceeds baseTailRunes).
+	if litStart := r.trailingLiteralPrefixStart(runes, minSafeEnd); litStart < safeEnd {
+		safeEnd = litStart
+	}
+
 	if r.policy.strict {
-		// 1. Do not split an ongoing non-whitespace token at the very end.
+		// 1. Do not split an ongoing ASCII token (email/base64/hex/URL/escape) at the very end.
 		tokStart := n
 		for tokStart > minSafeEnd && isTokenContinuationRune(runes[tokStart-1]) {
 			tokStart--
@@ -1119,7 +1152,7 @@ func (r *privacyStreamRedactor) computeSafeFlushCount(runes []rune) int {
 			safeEnd = obfStart
 		}
 
-		// Snap safeEnd left to avoid cutting inside a word/token.
+		// Snap safeEnd left to avoid cutting inside an ASCII word/token.
 		for safeEnd > minSafeEnd && isTokenContinuationRune(runes[safeEnd-1]) {
 			safeEnd--
 		}
@@ -1137,7 +1170,7 @@ func (r *privacyStreamRedactor) computeSafeFlushCount(runes []rune) int {
 	if n > r.holdRunes*streamHardCapFactor {
 		floor = minSafeEnd
 	}
-	winRadius := max(r.baseTailRunes, 48)
+	winRadius := max(r.baseTailRunes, r.policy.maxSecretLen, 48)
 	if r.policy.strict {
 		winRadius = max(winRadius, 256)
 		if len(r.policy.skeletons) > 0 {
@@ -1201,8 +1234,56 @@ func trailingObfEmailStart(runes []rune, minIdx int) int {
 	return scanStart + utf8.RuneCountInString(tail[:loc[0]])
 }
 
+func (r *privacyStreamRedactor) trailingLiteralPrefixStart(runes []rune, minIdx int) int {
+	n := len(runes)
+	if n == 0 || len(r.literalRunes) == 0 {
+		return n
+	}
+	earliest := n
+	lastFold := foldRuneLower(runes[n-1])
+	for _, lit := range r.literalRunes {
+		maxLen := min(len(lit), n-minIdx)
+		for k := maxLen; k >= 1; k-- {
+			if n-k >= earliest {
+				break
+			}
+			if lit[k-1] != lastFold {
+				continue
+			}
+			matched := true
+			for j := 0; j < k-1; j++ {
+				if foldRuneLower(runes[n-k+j]) != lit[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				earliest = n - k
+				break
+			}
+		}
+	}
+	return earliest
+}
+
+func tailHasASCIIEmailOrEncodeStarter(runes []rune, tailLen int) bool {
+	start := max(0, len(runes)-tailLen)
+	for _, r := range runes[start:] {
+		if r >= 128 || unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '"', '\'', '<', '>', ')', ']', '}', ',':
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func isTokenContinuationRune(r rune) bool {
-	if unicode.IsSpace(r) {
+	if r >= 128 || unicode.IsSpace(r) {
 		return false
 	}
 	switch r {

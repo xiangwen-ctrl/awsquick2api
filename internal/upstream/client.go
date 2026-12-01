@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -30,8 +31,9 @@ type Client struct {
 	trMu    sync.Mutex
 	trCache *cachedTransport
 
-	gwHostMu sync.Mutex
-	gwHosts  map[string]gwHostEntry
+	gwHostMu    sync.Mutex
+	gwHosts     map[string]gwHostEntry
+	tlsSessions tls.ClientSessionCache
 }
 
 func NewClient(cfg config.UpstreamConfig, cat *ModelCatalog) *Client {
@@ -39,10 +41,11 @@ func NewClient(cfg config.UpstreamConfig, cat *ModelCatalog) *Client {
 		cat = DefaultCatalog()
 	}
 	return &Client{
-		Threads: NewThreadStore(),
-		cfg:     cfg,
-		catalog: cat,
-		gwHosts: map[string]gwHostEntry{},
+		Threads:     NewThreadStore(),
+		cfg:         cfg,
+		catalog:     cat,
+		gwHosts:     map[string]gwHostEntry{},
+		tlsSessions: tls.NewLRUClientSessionCache(64),
 	}
 }
 

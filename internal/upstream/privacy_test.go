@@ -200,3 +200,112 @@ func TestPrivacyDLPURIUserinfoScope(t *testing.T) {
 		t.Errorf("DB URI userinfo should be kept: in %q out %q", pgURI, got)
 	}
 }
+
+func TestPrivacyDLPStreamFlushesChinesePromptlyWithoutLeaks(t *testing.T) {
+	longARN := "arn:aws:sts::123456789012:assumed-role/AmazonQuickDesktopExecutionRole/zhangsan88"
+	acct := &auth.Account{
+		Email:          "zhangsan88@gmail.com",
+		DisplayNameVal: "张三",
+		UserName:       "alice",
+		AWSAccountID:   "123456789012",
+		ActorARN:       longARN,
+		AccountID:      "qacct-77xy",
+		Namespace:      "tenantns42",
+	}
+	msgs := []map[string]any{{"role": "user", "content": "请分析这段代码。"}}
+	pol := buildAccountPrivacyPolicy(acct, msgs, true)
+
+	// Pure Chinese paragraph with fullwidth punctuation and no ASCII spaces must
+	// flush live rather than buffering up to strictStreamHoldRunes (2112 runes).
+	chinese := "你好，今天我来帮你排查一下缓存命中率和首字延迟的问题。首先我们需要核对网关层在流式输出时的缓冲行为，确认没有把正常的中文段落误判成超长编码字符串而整段扣留，然后再进一步验证多线程复用与连接握手开销。"
+	var live strings.Builder
+	red := newPrivacyPolicyStreamRedactor(pol, func(s string) { live.WriteString(s) })
+	rs := []rune(chinese)
+	firstEmitAt := -1
+	for i := 0; i < len(rs); i += 2 {
+		end := min(len(rs), i+2)
+		red.Push(string(rs[i:end]))
+		if firstEmitAt < 0 && live.Len() > 0 {
+			firstEmitAt = end
+		}
+	}
+	beforeFinish := len([]rune(live.String()))
+	red.Finish()
+	if firstEmitAt < 0 || firstEmitAt > 24 {
+		t.Fatalf("Chinese stream delayed first emit until %d runes (want <= 24)", firstEmitAt)
+	}
+	if beforeFinish < len(rs)-24 {
+		t.Fatalf("Chinese stream buffered too much before Finish: emitted %d/%d runes", beforeFinish, len(rs))
+	}
+	if live.String() != chinese {
+		t.Fatalf("Chinese stream altered benign text:\nwant: %q\n got: %q", chinese, live.String())
+	}
+
+	// Ensure CJK-adjacent secrets and long ARNs still never leak across 1-rune chunks.
+	prefix := "这是一段没有空格的中文前缀，用于验证流式脱敏边界不会漏出任何敏感信息："
+	b64CJK := base64.StdEncoding.EncodeToString([]byte("张三"))
+	leakCases := []struct {
+		name      string
+		strict    bool
+		input     string
+		forbidden []string
+	}{
+		{"cjk_glued_name", true, prefix + "张三，请查收。", []string{"张三"}},
+		{"cjk_spaced_name", true, prefix + "张   三，请查收。", []string{"张   三"}},
+		{"cjk_glued_email", true, prefix + "zhangsan88@gmail.com结束。", []string{"zhangsan88", "gmail.com"}},
+		{"cjk_glued_long_arn_strict", true, prefix + longARN + "结束。", []string{"AmazonQuickDesktopExecutionRole", "zhangsan88"}},
+		{"cjk_glued_long_arn_nonstrict", false, prefix + longARN + "结束。", []string{"AmazonQuickDesktopExecutionRole", "zhangsan88"}},
+		{"cjk_fullwidth_homoglyph", true, prefix + "ｚｈａｎｇｓａｎ８８结束。", []string{"ｚｈａｎｇｓａｎ８８"}},
+		{"cjk_obf_email_long", true, prefix + "very.long.corporate.employee.identifier.name [at] sub.department.enterprise.corpnet [dot] io 结束。", []string{"very.long.corporate", "enterprise.corpnet"}},
+		{"cjk_b64_name", true, prefix + b64CJK + "结束。", []string{b64CJK}},
+		{"cjk_url_encoded_name", true, prefix + "%E5%BC%A0%E4%B8%89结束。", []string{"%E5%BC%A0%E4%B8%89"}},
+		{"cjk_unicode_escaped_name", true, prefix + `\u5f20\u4e09结束。`, []string{`\u5f20\u4e09`}},
+	}
+	for _, tc := range leakCases {
+		p := buildAccountPrivacyPolicy(acct, msgs, tc.strict)
+		for _, chunk := range []int{1, 3, 7} {
+			got := dlpStream(p, tc.input, chunk)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Errorf("[%s] chunk=%d leaked %q in %q", tc.name, chunk, bad, got)
+				}
+			}
+			if !strings.Contains(got, redactedMarker) {
+				t.Errorf("[%s] chunk=%d missing redaction marker in %q", tc.name, chunk, got)
+			}
+		}
+	}
+}
+
+func TestPrivacyDLPStreamLongARNDoesNotInflateBaseTail(t *testing.T) {
+	longARN := "arn:aws:sts::123456789012:assumed-role/VeryLongCustomAmazonQuickRoleNameForLatencyTesting/zhangsan88"
+	acct := &auth.Account{
+		Email:          "zhangsan88@gmail.com",
+		DisplayNameVal: "张三",
+		ActorARN:       longARN,
+	}
+	msgs := []map[string]any{{"role": "user", "content": "hi"}}
+
+	// Even with a 102-char ActorARN, normal English streaming should start emitting
+	// once past defaultStreamBaseTail (48 runes), not wait for 101+ runes.
+	pol := buildAccountPrivacyPolicy(acct, msgs, true)
+	english := "Hello there, this is a completely normal English response that should flush well before a hundred runes are buffered. "
+	var out strings.Builder
+	red := newPrivacyPolicyStreamRedactor(pol, func(s string) { out.WriteString(s) })
+	rs := []rune(english)
+	firstEmitAt := -1
+	for i := 0; i < len(rs); i += 4 {
+		end := min(len(rs), i+4)
+		red.Push(string(rs[i:end]))
+		if firstEmitAt < 0 && out.Len() > 0 {
+			firstEmitAt = end
+		}
+	}
+	red.Finish()
+	if firstEmitAt < 0 || firstEmitAt > 64 {
+		t.Fatalf("English stream delayed first emit until %d runes (long ARN inflated tail)", firstEmitAt)
+	}
+	if out.String() != english {
+		t.Fatalf("English stream altered text:\nwant: %q\n got: %q", english, out.String())
+	}
+}
