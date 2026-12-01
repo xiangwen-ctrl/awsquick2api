@@ -52,8 +52,10 @@ jobs:
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
-      - name: Check panel JS syntax
-        run: node --check internal/panel/web/app.js
+      - name: Check panel JS syntax and config tests
+        run: |
+          node --check internal/panel/web/app.js
+          node --test scripts/test-panel-config.cjs
 
       - name: Build binary
         if: runner.os == 'Linux'

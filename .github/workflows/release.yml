@@ -66,6 +66,7 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           go test -race -count=1 ./...
           node --check internal/panel/web/app.js
+          node --test scripts/test-panel-config.cjs
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
       - name: Build cross-platform binaries
@@ -111,8 +112,9 @@ jobs:
           | `SHA256SUMS.txt` | 校验和 | SHA-256 校验文件 |
 
           ### Docker 镜像
-          - `docker pull ghcr.io/xiangwen-ctrl/awsquick2api:${TAG}`（支持 `linux/amd64` / `linux/arm64`）
-
+          EOF
+            printf -- '- `docker pull ghcr.io/xiangwen-ctrl/awsquick2api:%s`（支持 `linux/amd64` / `linux/arm64`）\n\n' "${TAG}" >> release-notes.md
+            cat >> release-notes.md <<'EOF'
           ### 快速使用
           1. 下载对应平台文件直接运行，首次启动自动生成 `config.json`。
           2. 浏览器访问 `http://127.0.0.1:8045/panel/`，输入 `config.json` 中的 `admin_key` 解锁并添加账号。

@@ -34,7 +34,7 @@ import (
 	"awsquick2api/internal/upstream"
 )
 
-var appVersion = "0.2.0"
+var appVersion = "0.2.1"
 
 func formatStartupErrorDialog(err error, logFileHint string) string {
 	msg := fmt.Sprintf("启动失败：%s", reqlog.ScrubCredentials(err.Error()))
