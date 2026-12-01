@@ -242,11 +242,36 @@ func (h *Handler) withAnthropicAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-const minPayloadReservation int64 = 64 << 10
+const (
+	minPayloadReservation        int64 = 64 << 10
+	maxThreadConversationIDBytes       = 512
+)
 
-type threadSessionContextKey struct{}
+type authKeyDigestContextKey struct{}
 type payloadBudgetContextKey struct{}
 type scopedKeyContextKey struct{}
+
+// deriveThreadSession binds an explicit client conversation/session identifier
+// to the authenticated API key digest. Thread reuse only activates when the
+// operator explicitly enables upstream.single_client_thread_reuse and the
+// request carries X-Aws-Quick-Conversation or a protocol session ID (e.g.
+// Anthropic metadata.user_id, Responses prompt_cache_key, Session-Id).
+func deriveThreadSession(keyDigest [32]byte, dedicatedHeader, convID string) string {
+	prefix := "hdr:"
+	id := strings.TrimSpace(dedicatedHeader)
+	if id == "" {
+		prefix = "cid:"
+		id = strings.TrimSpace(convID)
+	}
+	if len(id) == 0 || len(id) > maxThreadConversationIDBytes {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = h.Write(keyDigest[:])
+	_, _ = h.Write([]byte(prefix))
+	_, _ = h.Write([]byte(id))
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 func scopedKeyFromRequest(r *http.Request) *apikeys.KeyView {
 	if r == nil {
@@ -393,14 +418,9 @@ func (h *Handler) serveInference(
 		defer lease.release()
 		ctx = context.WithValue(ctx, payloadBudgetContextKey{}, lease)
 
-		// Only the dedicated conversation header authorizes reuse. Other conversation
-		// identifiers can still be used for choosing an account.
-		id := strings.TrimSpace(r.Header.Get("X-Aws-Quick-Conversation"))
-		if len(id) > 0 && len(id) <= 256 {
-			keyDigest := sha256.Sum256([]byte(key))
-			binding := sha256.Sum256(append(keyDigest[:], id...))
-			ctx = context.WithValue(ctx, threadSessionContextKey{}, hex.EncodeToString(binding[:]))
-		}
+		// Record the authenticated key digest so thread reuse (when explicitly
+		// enabled) is always strictly isolated per API key.
+		ctx = context.WithValue(ctx, authKeyDigestContextKey{}, sha256.Sum256([]byte(key)))
 	}
 	next(w, r.WithContext(ctx))
 }
@@ -562,9 +582,11 @@ func (h *Handler) runChatTurn(
 	req.ThinkingEffort = upstream.ResolveThinkingEffort(snap.Thinking, reqModel, slot, suffixEffort, req.ThinkingEffort)
 	strictDLP := snap.StrictPrivacyDLP
 	req.StrictPrivacyDLP = &strictDLP
-	req.ThreadSession, _ = r.Context().Value(threadSessionContextKey{}).(string)
 	if req.ConversationID == "" {
 		req.ConversationID = upstream.ConversationIDFromHeaders(r.Header)
+	}
+	if keyDigest, ok := r.Context().Value(authKeyDigestContextKey{}).([32]byte); ok {
+		req.ThreadSession = deriveThreadSession(keyDigest, r.Header.Get("X-Aws-Quick-Conversation"), req.ConversationID)
 	}
 
 	var (

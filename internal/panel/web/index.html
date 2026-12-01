@@ -79,7 +79,7 @@
           <div class="stat-card">
             <div class="stat-label">请求成功率 / 总数</div>
             <div class="stat-value" id="stat-reqs">-</div>
-            <div class="stat-sub" id="stat-ttfb">平均 TTFB - ms · 线程复用 0</div>
+            <div class="stat-sub" id="stat-ttfb">平均 TTFB - ms · 缓存 - · 复用 0</div>
           </div>
           <div class="stat-card">
             <div class="stat-label">运行状态 / 回调端口</div>
@@ -330,9 +330,9 @@
             </div>
           </div>
           <div class="quick-cfg-checks">
-            <label class="check-inline" for="qcfg-thread-reuse">
+            <label class="check-inline" for="qcfg-thread-reuse" title="默认关闭以防多人共享同一主密钥时跨会话复用；仅单人自用或按用户分发独立子密钥时建议开启">
               <input id="qcfg-thread-reuse" type="checkbox" />
-              <span>单客户端线程复用（upstream.single_client_thread_reuse）</span>
+              <span>单客户端线程复用（upstream.single_client_thread_reuse，按密钥与会话 ID 复用上下文以提升缓存命中）</span>
             </label>
             <label class="check-inline" for="qcfg-web-search">
               <input id="qcfg-web-search" type="checkbox" />

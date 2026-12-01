@@ -80,15 +80,17 @@ type Entry struct {
 
 // Metrics summarizes recent request performance for the Web dashboard.
 type Metrics struct {
-	TotalRequests   int64   `json:"total_requests"`
-	SuccessRequests int64   `json:"success_requests"`
-	ErrorRequests   int64   `json:"error_requests"`
-	SuccessRate     float64 `json:"success_rate"`
-	AvgTTFBMs       int64   `json:"avg_ttfb_ms"`
-	TotalPromptTok  int64   `json:"total_prompt_tokens"`
-	TotalCompTok    int64   `json:"total_completion_tokens"`
-	TotalTokens     int64   `json:"total_tokens"`
-	ThreadReused    int64   `json:"thread_reused"`
+	TotalRequests     int64   `json:"total_requests"`
+	SuccessRequests   int64   `json:"success_requests"`
+	ErrorRequests     int64   `json:"error_requests"`
+	SuccessRate       float64 `json:"success_rate"`
+	AvgTTFBMs         int64   `json:"avg_ttfb_ms"`
+	TotalPromptTok    int64   `json:"total_prompt_tokens"`
+	TotalCompTok      int64   `json:"total_completion_tokens"`
+	TotalCacheReadTok int64   `json:"total_cache_read_tokens"`
+	CacheHitRate      float64 `json:"cache_hit_rate"`
+	TotalTokens       int64   `json:"total_tokens"`
+	ThreadReused      int64   `json:"thread_reused"`
 }
 
 // LogLine is one sanitized runtime log line mirrored to the panel.
@@ -126,6 +128,7 @@ type Recorder struct {
 	ttfbCount    int64
 	promptSum    int64
 	compSum      int64
+	cacheReadSum int64
 	threadReused int64
 
 	logMu    sync.Mutex
@@ -233,8 +236,15 @@ func (r *Recorder) Record(e Entry) {
 		r.ttfbSumMs += e.TTFBMs
 		r.ttfbCount++
 	}
-	r.promptSum += int64(e.PromptTokens)
-	r.compSum += int64(e.CompletionTokens)
+	if e.PromptTokens > 0 {
+		r.promptSum += int64(e.PromptTokens)
+	}
+	if e.CompletionTokens > 0 {
+		r.compSum += int64(e.CompletionTokens)
+	}
+	if e.CacheReadTokens > 0 {
+		r.cacheReadSum += int64(e.CacheReadTokens)
+	}
 	if e.ThreadReused {
 		r.threadReused++
 	}
@@ -660,16 +670,25 @@ func (r *Recorder) Metrics() Metrics {
 	if r.ttfbCount > 0 {
 		avgTTFB = r.ttfbSumMs / r.ttfbCount
 	}
+	var cacheHitRate float64
+	if r.promptSum > 0 && r.cacheReadSum > 0 {
+		cacheHitRate = float64(r.cacheReadSum) / float64(r.promptSum) * 100.0
+		if cacheHitRate > 100.0 {
+			cacheHitRate = 100.0
+		}
+	}
 	return Metrics{
-		TotalRequests:   r.totalReqs,
-		SuccessRequests: r.succReqs,
-		ErrorRequests:   r.errReqs,
-		SuccessRate:     rate,
-		AvgTTFBMs:       avgTTFB,
-		TotalPromptTok:  r.promptSum,
-		TotalCompTok:    r.compSum,
-		TotalTokens:     r.promptSum + r.compSum,
-		ThreadReused:    r.threadReused,
+		TotalRequests:     r.totalReqs,
+		SuccessRequests:   r.succReqs,
+		ErrorRequests:     r.errReqs,
+		SuccessRate:       rate,
+		AvgTTFBMs:         avgTTFB,
+		TotalPromptTok:    r.promptSum,
+		TotalCompTok:      r.compSum,
+		TotalCacheReadTok: r.cacheReadSum,
+		CacheHitRate:      cacheHitRate,
+		TotalTokens:       r.promptSum + r.compSum,
+		ThreadReused:      r.threadReused,
 	}
 }
 

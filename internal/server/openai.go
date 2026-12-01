@@ -185,6 +185,11 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			convID = strings.TrimSpace(c)
 		}
 	}
+	if convID == "" {
+		if k, ok := body["prompt_cache_key"].(string); ok {
+			convID = strings.TrimSpace(k)
+		}
+	}
 
 	maxOutput, err := outputTokenLimit(body, "max_completion_tokens", "max_tokens")
 	if err != nil {

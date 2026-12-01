@@ -311,8 +311,9 @@
 
     const m = data.metrics || {};
     const rate = m.total_requests > 0 ? `${(m.success_rate || 0).toFixed(1)}%` : "-";
+    const cacheHit = (m.total_prompt_tokens || 0) > 0 ? `${(m.cache_hit_rate || 0).toFixed(1)}%` : "-";
     $("stat-reqs").textContent = `${rate} / ${m.total_requests || 0}`;
-    $("stat-ttfb").textContent = `平均 TTFB ${m.avg_ttfb_ms || 0} ms · 线程复用 ${m.thread_reused || 0}`;
+    $("stat-ttfb").textContent = `平均 TTFB ${m.avg_ttfb_ms || 0} ms · 缓存 ${cacheHit} · 复用 ${m.thread_reused || 0}`;
 
     $("stat-uptime").textContent = fmtUptime(data.uptime_sec);
     const activePorts = Array.isArray(data.active_cb_ports) && data.active_cb_ports.length ? data.active_cb_ports.join(",") : `${data.callback_port || 18080} (按需)`;
@@ -997,7 +998,11 @@ wire_api = "responses"`;
       tbody.innerHTML = `<tr><td colspan="8" class="empty">暂无匹配请求</td></tr>`;
       return;
     }
-    tbody.innerHTML = filtered.map((r) => `
+    tbody.innerHTML = filtered.map((r) => {
+      const cacheHit = r.prompt_tokens > 0 && r.cache_read_tokens > 0
+        ? `${Math.min(100, (r.cache_read_tokens / r.prompt_tokens) * 100).toFixed(1)}%`
+        : "";
+      return `
       <tr>
         <td>${fmtTime(r.ts)}</td>
         <td title="${esc(r.id || "")}"><code>${esc(r.path)}</code>${r.thread_reused ? ' <span class="badge">复用</span>' : ""}</td>
@@ -1012,9 +1017,13 @@ wire_api = "responses"`;
           ${r.error_code ? `<div class="muted" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;" title="${esc(requestErrorHints.get(r.error_code) || "请求失败")}">${esc(r.error_code)}</div>` : ""}
         </td>
         <td>${r.ttfb_ms || 0} / ${r.total_ms || 0} ms</td>
-        <td>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)}</td>
+        <td>
+          <div>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)}</div>
+          ${cacheHit ? `<div class="muted" style="font-size:11px;">缓存 ${cacheHit} (${fmtNum(r.cache_read_tokens)})</div>` : ""}
+        </td>
       </tr>
-    `).join("");
+    `;
+    }).join("");
   }
 
   $("requests-filter").addEventListener("input", renderRequests);

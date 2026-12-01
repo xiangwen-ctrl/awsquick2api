@@ -248,7 +248,7 @@ Anthropic Messages 支持 `output_config.format` 的 `json_schema` 类型。网�
 | --- | --- | --- |
 | `upstream.proxy_url` | `""` | 可选出站代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`），日志自动脱敏代理凭据 |
 | `upstream.web_search` | `false` | 全局默认是否开启 Amazon Quick 联网搜索（即使关闭，`/v1/responses` 与 `/v1/messages` 声明 `web_search*` 工具时也会按请求动态开启） |
-| `upstream.single_client_thread_reuse` | `false` | 单一可信客户端专用实例可开启，配合 `X-Aws-Quick-Conversation` 请求头复用上游会话线程 |
+| `upstream.single_client_thread_reuse` | `false` | 单人自用或按使用者分发独立子密钥时可开启；按「API 密钥 + 会话标识（`X-Aws-Quick-Conversation` / `Session-Id` / `metadata.user_id` / `prompt_cache_key`）」及完整历史哈希复用上游线程，显著提升多轮缓存命中率并降低 TTFB |
 | `upstream.max_frame_bytes` | `63000` | 单帧最大字节数（最小 `8192`），用于上下文拟合与超限重试 |
 | `pool.selection_strategy` | `"weighted"` | 多账号选号策略：`weighted`（按剩余额度加权）/ `round_robin`（轮询）/ `sequential`（顺序优先） |
 | `features.strict_privacy_dlp` | `true` | 严格隐私脱敏，防止共享推理密钥时泄露上游账号身份 |

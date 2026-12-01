@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"awsquick2api/internal/apikeys"
 	"awsquick2api/internal/config"
 	"awsquick2api/internal/upstream"
 )
@@ -772,30 +773,167 @@ func TestRequestPayloadBudgetReleased(t *testing.T) {
 	}
 }
 
-func TestThreadReuseRequiresDedicatedConversationHeader(t *testing.T) {
+func TestThreadReuseAcrossProtocolsAndIsolation(t *testing.T) {
 	mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
 		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Noted."}})
 		completeTurn(send)
 	})
-	for _, hdr := range []string{"X-Aws-Quick-Conversation", "Session-Id"} {
-		t.Run(hdr, func(t *testing.T) {
-			g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) { c.Upstream.Stateful = true })
-			for i, body := range []string{
-				`{"model":"amazon-smart","messages":[{"role":"user","content":"First question"}]}`,
-				`{"model":"amazon-smart","messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
-			} {
-				r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-				r.Header.Set("Authorization", "Bearer qk_test_key")
-				r.Header.Set(hdr, "test-conversation")
+
+	cases := []struct {
+		name     string
+		stateful bool
+		path     string
+		authHdr  string
+		authVal  string
+		hdrName  string
+		hdrVal   string
+		turn1    string
+		turn2    string
+		want     bool
+	}{
+		{
+			name:     "openai_dedicated_header",
+			stateful: true,
+			path:     "/v1/chat/completions",
+			authHdr:  "Authorization",
+			authVal:  "Bearer qk_test_key",
+			hdrName:  "X-Aws-Quick-Conversation",
+			hdrVal:   "conv-dedicated",
+			turn1:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     true,
+		},
+		{
+			name:     "openai_session_id_header",
+			stateful: true,
+			path:     "/v1/chat/completions",
+			authHdr:  "Authorization",
+			authVal:  "Bearer qk_test_key",
+			hdrName:  "Session-Id",
+			hdrVal:   "sess-standard",
+			turn1:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     true,
+		},
+		{
+			name:     "openai_prompt_cache_key",
+			stateful: true,
+			path:     "/v1/chat/completions",
+			authHdr:  "Authorization",
+			authVal:  "Bearer qk_test_key",
+			turn1:    `{"model":"amazon-smart","prompt_cache_key":"pck-openai-1","messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"amazon-smart","prompt_cache_key":"pck-openai-1","messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     true,
+		},
+		{
+			name:     "anthropic_metadata_user_id",
+			stateful: true,
+			path:     "/v1/messages",
+			authHdr:  "x-api-key",
+			authVal:  "qk_test_key",
+			turn1:    `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"user_abc_account_111_session_222"},"messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"user_abc_account_111_session_222"},"messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     true,
+		},
+		{
+			name:     "responses_prompt_cache_key",
+			stateful: true,
+			path:     "/v1/responses",
+			authHdr:  "Authorization",
+			authVal:  "Bearer qk_test_key",
+			turn1:    `{"model":"amazon-smart","prompt_cache_key":"codex-session-99","input":[{"type":"message","role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"amazon-smart","prompt_cache_key":"codex-session-99","input":[{"type":"message","role":"user","content":"First question"},{"type":"message","role":"assistant","content":"Noted."},{"type":"message","role":"user","content":"Follow-up"}]}`,
+			want:     true,
+		},
+		{
+			name:     "no_session_id_never_reuses",
+			stateful: true,
+			path:     "/v1/chat/completions",
+			authHdr:  "Authorization",
+			authVal:  "Bearer qk_test_key",
+			turn1:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"amazon-smart","messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     false,
+		},
+		{
+			name:     "disabled_by_default_never_reuses",
+			stateful: false,
+			path:     "/v1/messages",
+			authHdr:  "x-api-key",
+			authVal:  "qk_test_key",
+			hdrName:  "X-Aws-Quick-Conversation",
+			hdrVal:   "conv-off",
+			turn1:    `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"sess-off"},"messages":[{"role":"user","content":"First question"}]}`,
+			turn2:    `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"sess-off"},"messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`,
+			want:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) { c.Upstream.Stateful = tc.stateful })
+			for i, body := range []string{tc.turn1, tc.turn2} {
+				r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+				r.Header.Set(tc.authHdr, tc.authVal)
+				if tc.hdrName != "" {
+					r.Header.Set(tc.hdrName, tc.hdrVal)
+				}
 				w := httptest.NewRecorder()
 				g.h.ServeHTTP(w, r)
 				reused := w.Header().Get("X-Quick-Thread-Reused") == "true"
-				if w.Code != http.StatusOK || reused != (i == 1 && hdr == "X-Aws-Quick-Conversation") {
-					t.Fatalf("turn %d: status %d, thread reuse=%v", i+1, w.Code, reused)
+				wantReused := i == 1 && tc.want
+				if w.Code != http.StatusOK || reused != wantReused {
+					t.Fatalf("turn %d: status=%d reused=%v want=%v body=%s", i+1, w.Code, reused, wantReused, w.Body.String())
 				}
 			}
 		})
 	}
+
+	t.Run("isolated_across_different_api_keys", func(t *testing.T) {
+		g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) { c.Upstream.Stateful = true })
+		ks, err := apikeys.NewStore("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, keyA, err := ks.Create(apikeys.CreateInput{Name: "user-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, keyB, err := ks.Create(apikeys.CreateInput{Name: "user-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.h.cfg.APIKeys = ks
+
+		turn1 := `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"shared-session-id"},"messages":[{"role":"user","content":"First question"}]}`
+		turn2 := `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"shared-session-id"},"messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`
+
+		r1 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn1))
+		r1.Header.Set("x-api-key", keyA)
+		w1 := httptest.NewRecorder()
+		g.h.ServeHTTP(w1, r1)
+		if w1.Code != http.StatusOK {
+			t.Fatalf("keyA turn 1 failed: %d %s", w1.Code, w1.Body.String())
+		}
+
+		// Key B presenting the same session ID and exact history must not reuse Key A's thread.
+		r2 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn2))
+		r2.Header.Set("x-api-key", keyB)
+		w2 := httptest.NewRecorder()
+		g.h.ServeHTTP(w2, r2)
+		if w2.Code != http.StatusOK || w2.Header().Get("X-Quick-Thread-Reused") == "true" {
+			t.Fatalf("keyB must not reuse keyA thread: status=%d reused=%q", w2.Code, w2.Header().Get("X-Quick-Thread-Reused"))
+		}
+
+		// Key A continuing its own session still reuses its thread.
+		r3 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(turn2))
+		r3.Header.Set("x-api-key", keyA)
+		w3 := httptest.NewRecorder()
+		g.h.ServeHTTP(w3, r3)
+		if w3.Code != http.StatusOK || w3.Header().Get("X-Quick-Thread-Reused") != "true" {
+			t.Fatalf("keyA own turn 2 should reuse thread: status=%d reused=%q", w3.Code, w3.Header().Get("X-Quick-Thread-Reused"))
+		}
+	})
 }
 
 func TestInferenceRequiresUsableConfiguredKey(t *testing.T) {

@@ -397,3 +397,32 @@ func TestArchiveMigrationMixedVersionsAndRetry(t *testing.T) {
 		t.Fatal("migration must finish before the writer starts")
 	}
 }
+
+func TestRecorderMetricsCacheHitRate(t *testing.T) {
+	r := New("", false)
+	defer r.Close()
+
+	if m := r.Metrics(); m.TotalCacheReadTok != 0 || m.CacheHitRate != 0 {
+		t.Fatalf("empty recorder cache metrics = %+v, want 0", m)
+	}
+
+	r.Record(Entry{ID: NewRequestID(), Status: 200, PromptTokens: 80000, CompletionTokens: 200, CacheReadTokens: 32000})
+	r.Record(Entry{ID: NewRequestID(), Status: 200, PromptTokens: 80000, CompletionTokens: 400, CacheReadTokens: 80000})
+	r.Record(Entry{ID: NewRequestID(), Status: 500, PromptTokens: 0, CacheReadTokens: -10})
+
+	m := r.Metrics()
+	if m.TotalPromptTok != 160000 || m.TotalCacheReadTok != 112000 {
+		t.Fatalf("unexpected token totals: %+v", m)
+	}
+	if m.CacheHitRate < 69.99 || m.CacheHitRate > 70.01 {
+		t.Fatalf("CacheHitRate = %.4f, want 70.0", m.CacheHitRate)
+	}
+
+	// Clamp to 100% if an upstream ever reports cache_read > prompt.
+	r2 := New("", false)
+	defer r2.Close()
+	r2.Record(Entry{ID: NewRequestID(), Status: 200, PromptTokens: 100, CacheReadTokens: 150})
+	if got := r2.Metrics().CacheHitRate; got != 100.0 {
+		t.Fatalf("clamped CacheHitRate = %.2f, want 100.0", got)
+	}
+}
