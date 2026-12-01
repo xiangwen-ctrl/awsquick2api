@@ -531,6 +531,8 @@ func TestPanelQuickConfigPatchesCurrentConfig(t *testing.T) {
 	for _, patch := range []string{
 		`{"admin_key":"example"}`,
 		`{"pool":{"max_rotate":null}}`,
+		`{"pool":{"max_rotate":0}}`,
+		`{"pool":{"max_rotate":-1}}`,
 		`{"pool":{"max_in_flight":1}}`,
 		`{"upstream":{"web_search":"true"}}`,
 	} {
@@ -607,6 +609,53 @@ func TestPanelQuickConfigChecksCurrentAdminKeyBeforeSave(t *testing.T) {
 	w = doPanelReq(pn, http.MethodPatch, path, "localhost", "", rotated.AdminKey, patch)
 	if w.Code != http.StatusOK || mc.get().Pool.MaxRotate != 7 {
 		t.Fatalf("current admin key could not save: status %d", w.Code)
+	}
+}
+
+func TestPanelConfigMutationsRecheckAdminKeyUnderLock(t *testing.T) {
+	pn, mc, _ := newHardeningPanel(t, nil)
+	initial := mc.get()
+	rotated := *initial
+	rotated.AdminKey = "qka_rotated_fixture_2"
+	pn.cfg.Live.UpdateFrom(&rotated)
+
+	// Claude aliases toggle
+	r := httptest.NewRequest(http.MethodPatch, "/panel/api/features/claude-aliases", strings.NewReader(`{"enabled":false}`))
+	r.Header.Set("Authorization", "Bearer "+initial.AdminKey)
+	w := httptest.NewRecorder()
+	pn.handleClaudeAliasesToggle(w, r)
+	if w.Code != http.StatusUnauthorized || mc.get().Features.ClaudeAliases != initial.Features.ClaudeAliases {
+		t.Fatalf("claude aliases toggle admitted revoked key: status=%d enabled=%v", w.Code, mc.get().Features.ClaudeAliases)
+	}
+
+	// Strict privacy toggle
+	r = httptest.NewRequest(http.MethodPatch, "/panel/api/features/strict-privacy-dlp", strings.NewReader(`{"enabled":false}`))
+	r.Header.Set("Authorization", "Bearer "+initial.AdminKey)
+	w = httptest.NewRecorder()
+	pn.handleStrictPrivacyToggle(w, r)
+	if w.Code != http.StatusUnauthorized || mc.get().Features.StrictPrivacyDLP != initial.Features.StrictPrivacyDLP {
+		t.Fatalf("strict privacy toggle admitted revoked key: status=%d enabled=%v", w.Code, mc.get().Features.StrictPrivacyDLP)
+	}
+
+	// Model visibility toggle
+	r = httptest.NewRequest(http.MethodPatch, "/panel/api/models/amazon-smart", strings.NewReader(`{"visible":false}`))
+	r.SetPathValue("id", "amazon-smart")
+	r.Header.Set("Authorization", "Bearer "+initial.AdminKey)
+	w = httptest.NewRecorder()
+	pn.handleModelVisibilityToggle(w, r)
+	if w.Code != http.StatusUnauthorized || len(mc.get().Models.Hidden) != len(initial.Models.Hidden) {
+		t.Fatalf("model visibility toggle admitted revoked key: status=%d hidden=%v", w.Code, mc.get().Models.Hidden)
+	}
+
+	// Model rename
+	origID := pn.cfg.Upstream.GetCatalog().Specs[0].ID
+	r = httptest.NewRequest(http.MethodPut, "/panel/api/models/smart/rename", strings.NewReader(`{"id":"hijacked-smart","display":"Hijacked"}`))
+	r.SetPathValue("slot", "smart")
+	r.Header.Set("Authorization", "Bearer "+initial.AdminKey)
+	w = httptest.NewRecorder()
+	pn.handleModelRename(w, r)
+	if w.Code != http.StatusUnauthorized || pn.cfg.Upstream.GetCatalog().Specs[0].ID != origID {
+		t.Fatalf("model rename admitted revoked key: status=%d id=%q", w.Code, pn.cfg.Upstream.GetCatalog().Specs[0].ID)
 	}
 }
 

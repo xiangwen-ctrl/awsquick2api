@@ -344,6 +344,26 @@ func TestScopedQuotaSettlesOnlyTheSelectedAttempt(t *testing.T) {
 	assertScopedUsage(t, g, 1, 8)
 }
 
+func TestScopedQuotaRetryPreservesKnownUsageWhenFallbackFailsWithoutUsage(t *testing.T) {
+	var attempts atomic.Int32
+	mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+		if attempts.Add(1) == 1 {
+			sendQuotaEvent(send, "turn_usage", map[string]any{"input_tokens": 80})
+			sendQuotaEvent(send, "message_complete", nil)
+			sendQuotaEvent(send, "turn_completed", nil)
+			return
+		}
+		// Second attempt fails before reporting any turn_usage.
+		sendQuotaEvent(send, "error", map[string]any{"message": "upstream failure"})
+	})
+	g, key := scopedQuotaGateway(t, mock.URL, 1, 100)
+	w := quotaRequest(g.h, quotaProtocols[0].request(context.Background(), key, "hi", false, 20))
+	if w.Code != http.StatusBadGateway || attempts.Load() != 2 {
+		t.Fatalf("empty retry fallback failure: status=%d body=%s attempts=%d", w.Code, w.Body.String(), attempts.Load())
+	}
+	assertScopedUsage(t, g, 0, 80)
+}
+
 type quotaWaitingContext struct {
 	context.Context
 	waiting chan struct{}

@@ -792,9 +792,11 @@ func (h *Handler) runChatTurn(
 					}
 				})
 
-				// Chat preserves numeric usage from the selected attempt even
-				// when the upstream turn ends in a cancellation or error.
-				knownTokens = int64(res.Usage.TotalTokens)
+				// Preserve known upstream usage across retries so a subsequent failed
+				// attempt reporting zero usage cannot erase earlier billed tokens.
+				if tok := int64(res.Usage.TotalTokens); tok > knownTokens {
+					knownTokens = tok
+				}
 				streamMu.Lock()
 				turnDone = true
 				timerFired := false
@@ -815,6 +817,8 @@ func (h *Handler) runChatTurn(
 				if cerr == nil && hasOutput {
 					// A failed downstream write can cancel the stream after
 					// upstream has already completed and reported its usage.
+					// Settle the completed attempt's reported usage.
+					knownTokens = int64(res.Usage.TotalTokens)
 					countRequest = true
 					lease.MarkSuccess(res.Usage.TotalTokens)
 					if ctx.Err() == nil && req.Stream && !wasCommitted && onStartStream != nil {

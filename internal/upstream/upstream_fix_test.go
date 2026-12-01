@@ -402,6 +402,32 @@ func TestModelCatalogAliasGaps(t *testing.T) {
 	}
 }
 
+func TestModelCatalogLogModelIDNormalizesKnownAliasesAndRejectsUnknown(t *testing.T) {
+	cat := DefaultCatalog()
+	for in, want := range map[string]string{
+		"amazon-smart":                "amazon-smart",
+		"aws-quick/amazon-smart":      "amazon-smart",
+		"aws-quick/amazon-smart-high": "amazon-smart-high",
+		"qw/balanced-low":             "amazon-balanced-low",
+		"qw-fast":                     "amazon-fast",
+		"claude-sonnet-4-6[1m]":       "claude-sonnet-4-6",
+		"us.anthropic.claude-sonnet-4-5-20250929-v1:0":  "claude-sonnet-4-5-20250929",
+		"global.anthropic.claude-haiku-4-5-20251001-v1": "claude-haiku-4-5-20251001",
+		"anthropic.claude-opus-4-1-20250805-v1:0-high":  "claude-opus-4-1-20250805-high",
+		"secret@corp.com":           "",
+		"aws-quick/secret@corp.com": "",
+		strings.Repeat("a", 257):    "",
+	} {
+		if got := cat.LogModelID(in); got != want {
+			t.Errorf("LogModelID(%q) = %q, want %q", in, got, want)
+		}
+	}
+	var nilCat *ModelCatalog
+	if got := nilCat.LogModelID("amazon-smart"); got != "" {
+		t.Fatalf("nil catalog LogModelID = %q, want empty", got)
+	}
+}
+
 // P1-5: guardrail_blocked on a resumed thread must not trigger a fresh-thread retry.
 func TestChatNoRetryOnGuardrailBlocked(t *testing.T) {
 	srv, count := newMockQuick(t, func(n int, conn *websocket.Conn, send func(map[string]any), _ func([]byte)) {

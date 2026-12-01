@@ -827,8 +827,8 @@ func (p *Panel) handleClaudeAliasesToggle(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if _, err := p.patchConfig(map[string]any{"features": map[string]any{"claude_aliases": req.Enabled}}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if _, status, err := p.patchConfigAuthorized(r, map[string]any{"features": map[string]any{"claude_aliases": req.Enabled}}, http.StatusInternalServerError); err != nil {
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enabled})
@@ -848,6 +848,10 @@ func (p *Panel) handleModelVisibilityToggle(w http.ResponseWriter, r *http.Reque
 	}
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
+	if !p.verifyCurrentAdminKey(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized: valid admin_key required"})
+		return
+	}
 	if p.cfg.LoadConfig == nil || p.cfg.SaveConfig == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "config save unavailable"})
 		return
@@ -917,6 +921,10 @@ func (p *Panel) handleModelRename(w http.ResponseWriter, r *http.Request) {
 	}
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
+	if !p.verifyCurrentAdminKey(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized: valid admin_key required"})
+		return
+	}
 	next, spec, oldID, err := p.cfg.Upstream.GetCatalog().RenameSlot(slot, req.ID, req.Display)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1056,8 +1064,8 @@ func (p *Panel) handleStrictPrivacyToggle(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing enabled"})
 		return
 	}
-	if _, err := p.patchConfig(map[string]any{"features": map[string]any{"strict_privacy_dlp": *req.Enabled}}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if _, status, err := p.patchConfigAuthorized(r, map[string]any{"features": map[string]any{"strict_privacy_dlp": *req.Enabled}}, http.StatusInternalServerError); err != nil {
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": *req.Enabled})
@@ -1166,21 +1174,29 @@ func (p *Panel) handleQuickConfigSave(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (p *Panel) saveQuickConfig(r *http.Request, patch map[string]any) (SaveConfigResult, int, error) {
+func (p *Panel) verifyCurrentAdminKey(r *http.Request) bool {
+	key := p.currentAdminKey()
+	return config.ValidAdminKey(key) && httpauth.VerifyBearer(r, key)
+}
+
+func (p *Panel) patchConfigAuthorized(r *http.Request, patch map[string]any, errStatus int) (SaveConfigResult, int, error) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 
-	// Key rotation and this write share saveMu. Recheck the live key after
+	// Key rotation and config writes share saveMu. Recheck the live key after
 	// acquiring the lock because the request may have been admitted earlier.
-	key := p.currentAdminKey()
-	if !config.ValidAdminKey(key) || !httpauth.VerifyBearer(r, key) {
+	if !p.verifyCurrentAdminKey(r) {
 		return SaveConfigResult{}, http.StatusUnauthorized, errors.New("unauthorized: valid admin_key required")
 	}
 	res, err := p.patchConfigLocked(patch)
 	if err != nil {
-		return SaveConfigResult{}, http.StatusBadRequest, err
+		return SaveConfigResult{}, errStatus, err
 	}
 	return res, http.StatusOK, nil
+}
+
+func (p *Panel) saveQuickConfig(r *http.Request, patch map[string]any) (SaveConfigResult, int, error) {
+	return p.patchConfigAuthorized(r, patch, http.StatusBadRequest)
 }
 
 func readConfigWriteBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -1226,6 +1242,9 @@ func parseQuickConfigPatch(raw []byte) (map[string]any, error) {
 			if bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
 				return nil, fmt.Errorf("invalid value for %s", name)
 			}
+			if name == "pool.max_rotate" && *dst.(*int) < 1 {
+				return nil, fmt.Errorf("invalid value for %s", name)
+			}
 			values[field] = value
 		}
 		patch[section] = values
@@ -1241,12 +1260,6 @@ func writeConfigSaveResult(w http.ResponseWriter, res SaveConfigResult) {
 		"effective_admin_key": res.EffectiveAdminKey,
 		"env_overrides":       res.EnvOverrides,
 	})
-}
-
-func (p *Panel) patchConfig(patch map[string]any) (SaveConfigResult, error) {
-	p.saveMu.Lock()
-	defer p.saveMu.Unlock()
-	return p.patchConfigLocked(patch)
 }
 
 func (p *Panel) patchConfigLocked(patch map[string]any) (SaveConfigResult, error) {

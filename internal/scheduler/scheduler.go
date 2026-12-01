@@ -396,6 +396,12 @@ func (s *Scheduler) refreshOneQuota(ctx context.Context, uid string) (pool.Quota
 		return pool.QuotaInfo{}, false, errQuotaAccountChanged
 	}
 	q, err := up.GetQuota(ctx, acct)
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)) {
+		// Local cancellation is not an upstream failure and must not mark the
+		// account failed or advance the watermark ahead of an older refresh.
+		cached, _ := p.QuotaOf(uid)
+		return cached, false, err
+	}
 	result := pool.QuotaResult{Quota: q, Failed: err != nil}
 	if err == nil {
 		result.UseCachedAdvanced = p.HasCachedQuotaAdvanced(query, time.Now())

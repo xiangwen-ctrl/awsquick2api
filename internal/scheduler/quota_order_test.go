@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -345,5 +346,49 @@ func TestQuotaRefreshOrdersRecoveryAndPersistsCurrentSnapshot(t *testing.T) {
 	p.MarkRateLimited(uid, "other_limit", time.Hour)
 	if _, err := s.RefreshOneQuota(t.Context(), uid); err != nil || p.Snapshot()[0].CooldownReason != "other_limit" {
 		t.Errorf("eligible result changed unrelated cooldown: %v", err)
+	}
+}
+
+func TestQuotaRefreshCanceledDoesNotMarkFailureOrBlockOlderSuccess(t *testing.T) {
+	started, block, release := quotaBarrier(t)
+	var calls atomic.Int32
+	older := pool.QuotaInfo{Known: true, MonthlyLimit: 100, MonthlyUsed: 15, UpdatedAt: 30}
+	cached := pool.QuotaInfo{Known: true, MonthlyLimit: 100, MonthlyUsed: 60, UpdatedAt: 10}
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+
+	up := &fakeUpstream{quotaFn: func(*auth.Account) (pool.QuotaInfo, error) {
+		if calls.Add(1) == 1 {
+			block()
+			return older, nil
+		}
+		cancelB()
+		return pool.QuotaInfo{}, context.Canceled
+	}}
+	const uid = "soc_quota_cancel"
+	s, p := newTestScheduler(up, newAcct(uid, time.Now().Add(time.Hour).UnixMilli()))
+	p.UpdateQuota(uid, cached)
+
+	a := startQuota(t, s, uid)
+	awaitQuotaTest(t, started)
+
+	gotB, errB := s.RefreshOneQuota(ctxB, uid)
+	if !errors.Is(errB, context.Canceled) {
+		t.Fatalf("canceled query err = %v, want context.Canceled", errB)
+	}
+	if gotB != cached {
+		t.Fatalf("canceled query returned %+v, want cached %+v", gotB, cached)
+	}
+	if q := quotaOf(t, p, uid); q != cached || q.UnavailableReason != "" {
+		t.Fatalf("canceled query polluted cached quota: %+v", q)
+	}
+
+	release()
+	resA := awaitQuotaTest(t, a)
+	if resA.err != nil || resA.quota != older {
+		t.Fatalf("older query after canceled sibling returned %+v, %v; want %+v", resA.quota, resA.err, older)
+	}
+	if q := quotaOf(t, p, uid); q != older {
+		t.Fatalf("pool quota = %+v, want older healthy result %+v", q, older)
 	}
 }

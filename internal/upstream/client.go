@@ -118,7 +118,7 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 		// A replaced upstream credential starts with its own history.
 		accountBinding, _ := json.Marshal([]string{acct.TenantURL, acct.Provider, acct.UID, acct.AccessToken})
 		acctKey = Digest(string(accountBinding))
-		policyBinding, _ := json.Marshal([]any{req.Slot, req.ThinkingEffort, pt.webSearch, req.MaxOutputTokens, pt.fullCustom, pt.respFmt, cfg.KeepSessions})
+		policyBinding, _ := json.Marshal([]any{req.Slot, req.ThinkingEffort, pt.webSearch, req.MaxOutputTokens, pt.fullCustom, pt.respFmt, req.AssertFormats, cfg.KeepSessions})
 		threadSession = req.ThreadSession + ":" + Digest(string(policyBinding))
 	}
 	strictDLP := true
@@ -236,10 +236,13 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 				smallerLimit := int(float64(cfg.MaxFrameBytes) * 0.7)
 				if smallerLimit >= 4096 {
 					if comp2, c2err := c.composeTurn(ctx, acct, sess, cfg, pt, thread, threadID, smallerLimit); c2err == nil {
+						prevUsage := res.Usage
 						initStreamGuards()
 						res, werr = c.executeWSTurn(ctx, acct, sess, cfg, comp2.Input, emitWrapped, req.ObserveUsage)
 						if werr == nil {
 							composed = comp2
+						} else if res.Usage.TotalTokens == 0 && prevUsage.TotalTokens > 0 {
+							res.Usage = prevUsage
 						}
 					}
 				}
@@ -322,7 +325,11 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 		// fresh full-history thread. Handshake, guardrail, rate-limit, completion and invalid-request
 		// failures are not caused by the stale thread, so retrying them only doubles cost.
 		if !errors.As(err, &ue) || (ue.Kind != ErrKindHandshake && ue.Kind != ErrKindBlocked && ue.Kind != ErrKindInvalid && ue.Kind != ErrKindCompletion && !ue.IsRateLimit()) {
+			prevUsage := res.Usage
 			res, err = runAttempt(nil)
+			if err != nil && res.Usage.TotalTokens == 0 && prevUsage.TotalTokens > 0 {
+				res.Usage = prevUsage
+			}
 		}
 	}
 	if err != nil {

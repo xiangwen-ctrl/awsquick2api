@@ -278,24 +278,47 @@ func buildCatalog(specs []ModelSpec, claudeAliases []ClaudeAlias) *ModelCatalog 
 
 // LogModelID returns a canonical identifier from the local catalog for logging.
 func (c *ModelCatalog) LogModelID(model string) string {
-	if len(model) > 256 {
+	if c == nil || len(model) > 256 {
 		return ""
 	}
-	key := strings.ToLower(strings.TrimSpace(model))
-	if spec, ok := c.byLower[key]; ok {
-		return spec.ID
+	cleaned := strings.TrimSpace(bracketTagRE.ReplaceAllString(model, ""))
+	if cleaned == "" {
+		return ""
 	}
-	if spec, ok := c.claudeByLower[key]; ok {
-		return spec.ID
+	key := strings.ToLower(cleaned)
+	if idx := strings.LastIndexByte(key, '/'); idx >= 0 {
+		key = key[idx+1:]
+	}
+	lookup := func(candidate string) (string, bool) {
+		if spec, ok := c.byLower[candidate]; ok {
+			return spec.ID, true
+		}
+		if spec, ok := c.claudeByLower[candidate]; ok {
+			return spec.ID, true
+		}
+		if trimmed, ok := strings.CutPrefix(candidate, "qw-"); ok {
+			if spec, ok := c.byLower[trimmed]; ok {
+				return spec.ID, true
+			}
+			if spec, ok := c.claudeByLower[trimmed]; ok {
+				return spec.ID, true
+			}
+		}
+		if norm := normalizeBedrockModelID(candidate); norm != candidate {
+			if spec, ok := c.claudeByLower[norm]; ok {
+				return spec.ID, true
+			}
+		}
+		return "", false
+	}
+	if id, ok := lookup(key); ok {
+		return id
 	}
 	// Effort-qualified IDs are local variants of catalog models.
 	for _, suffix := range []string{"-off", "-low", "-medium", "-high"} {
 		if base, ok := strings.CutSuffix(key, suffix); ok {
-			if spec, ok := c.byLower[base]; ok {
-				return spec.ID + suffix
-			}
-			if spec, ok := c.claudeByLower[base]; ok {
-				return spec.ID + suffix
+			if id, ok := lookup(base); ok {
+				return id + suffix
 			}
 		}
 	}
