@@ -198,8 +198,8 @@ func TestComposeOverflowOffloadHonorsStrictDLP(t *testing.T) {
 		c, acct, cfg := m.client(true)
 		_, _, err := composeFor(t, c, acct, cfg, overflowRequest(nil), nil, 4096)
 		var ue *UpstreamError
-		if !errors.As(err, &ue) || ue.Kind != ErrKindBlocked {
-			t.Fatalf("expected ErrKindBlocked in strict mode, got %v", err)
+		if !errors.As(err, &ue) || ue.Kind != ErrKindBlocked || ue.Code != "attachment_dlp_blocked" {
+			t.Fatalf("expected ErrKindBlocked with attachment_dlp_blocked in strict mode, got %+v (%v)", ue, err)
 		}
 		if m.uploads.Load() != 1 || m.delivered.Load() != 0 {
 			t.Fatalf("uploads=%d delivered=%d", m.uploads.Load(), m.delivered.Load())

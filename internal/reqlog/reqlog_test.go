@@ -426,3 +426,15 @@ func TestRecorderMetricsCacheHitRate(t *testing.T) {
 		t.Fatalf("clamped CacheHitRate = %.2f, want 100.0", got)
 	}
 }
+
+func TestRecorderPreservesAttachmentDLPBlockedCode(t *testing.T) {
+	r := New("", false)
+	defer r.Close()
+
+	r.Record(Entry{ID: NewRequestID(), Status: 400, ErrorCode: "attachment_dlp_blocked"})
+	r.Record(Entry{ID: NewRequestID(), Status: 400, ErrorCode: "content_filter"})
+	got := r.Recent(2)
+	if len(got) != 2 || got[0].ErrorCode != "content_filter" || got[1].ErrorCode != "attachment_dlp_blocked" {
+		t.Fatalf("unexpected recorded error codes: %+v", got)
+	}
+}

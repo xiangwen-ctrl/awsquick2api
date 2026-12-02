@@ -439,8 +439,9 @@ func TestThreadReuseRequiresNewExplicitSetting(t *testing.T) {
 		body string
 		want bool
 	}{
-		{`{}`, false},
-		{`{"upstream":{"stateful":true}}`, false},
+		{`{}`, true},
+		{`{"upstream":{"stateful":false}}`, true},
+		{`{"upstream":{"single_client_thread_reuse":false}}`, false},
 		{`{"upstream":{"single_client_thread_reuse":true}}`, true},
 	} {
 		if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
@@ -448,7 +449,7 @@ func TestThreadReuseRequiresNewExplicitSetting(t *testing.T) {
 		}
 		cfg, err := LoadFileOnly(path)
 		if err != nil || cfg.Upstream.Stateful != tc.want {
-			t.Fatalf("unexpected reuse setting for %s: %v", tc.body, err)
+			t.Fatalf("unexpected reuse setting for %s: got=%v want=%v err=%v", tc.body, cfg.Upstream.Stateful, tc.want, err)
 		}
 	}
 }

@@ -57,6 +57,10 @@ type Account struct {
 	DeviceID              string `json:"device_id"`  // Stable UUID v4 sent as outpostId
 	AddedAt               int64  `json:"added_at,omitempty"`
 	UpdatedAt             int64  `json:"updated_at,omitempty"`
+	// IdentityGen is an in-memory credential-identity generation assigned by the pool:
+	// preserved across routine OAuth token refreshes and bumped on account replacement
+	// so thread reuse survives token rotation without leaking across replaced accounts.
+	IdentityGen uint64 `json:"-"`
 }
 
 // NormalizeProvider maps raw provider input to a canonical Quick provider name.

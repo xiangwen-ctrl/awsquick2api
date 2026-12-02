@@ -248,7 +248,7 @@ Anthropic Messages 支持 `output_config.format` 的 `json_schema` 类型。网�
 | --- | --- | --- |
 | `upstream.proxy_url` | `""` | 可选出站代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`），日志自动脱敏代理凭据 |
 | `upstream.web_search` | `false` | 全局默认是否开启 Amazon Quick 联网搜索（即使关闭，`/v1/responses` 与 `/v1/messages` 声明 `web_search*` 工具时也会按请求动态开启） |
-| `upstream.single_client_thread_reuse` | `false` | 单人自用或按使用者分发独立子密钥时可开启；按「API 密钥 + 会话标识（`X-Aws-Quick-Conversation` / `Session-Id` / `metadata.user_id` / `prompt_cache_key`）」及完整历史哈希复用上游线程，显著提升多轮缓存命中率并降低 TTFB |
+| `upstream.single_client_thread_reuse` | `true` | 默认开启；仅对携带显式会话标识（`X-Aws-Quick-Conversation` / `Session-Id` / `metadata.user_id` / `prompt_cache_key`）的请求按「API 密钥 + 会话 ID + 完整历史前缀」隔离复用上游线程，显著提升 Claude Code / Codex 多轮缓存命中率并降低 TTFB；多人共用同一主密钥且客户端写死同一 `user_id` 时可关闭 |
 | `upstream.max_frame_bytes` | `63000` | 单帧最大字节数（最小 `8192`），用于上下文拟合与超限重试 |
 | `pool.selection_strategy` | `"weighted"` | 多账号选号策略：`weighted`（按剩余额度加权）/ `round_robin`（轮询）/ `sequential`（顺序优先） |
 | `features.strict_privacy_dlp` | `true` | 严格隐私脱敏，防止共享推理密钥时泄露上游账号身份 |
@@ -322,6 +322,13 @@ Anthropic Messages 支持 `output_config.format` 的 `json_schema` 类型。网�
 <summary><strong>4. 顶栏出现「上游劣化」提示或调用异常怎么排查？</strong></summary>
 
 顶栏会在最近 5 分钟样本慢响应或 5xx 偏高时自动预警。可先点击顶栏 **「在线测试」** 验证单账号与模型是否正常；需要反馈排查时，可在「运行日志」页点击 **「导出脱敏日志 (ZIP)」** 获取已自动脱敏的诊断日志包。
+</details>
+
+<details>
+<summary><strong>5. 某些 Agent 客户端报 400 <code>content_filter</code>（<code>That content did not pass our automated check</code>）或 <code>attachment_dlp_blocked</code>？</strong></summary>
+
+- **`content_filter`（上游安全护栏拦截）**：部分 Agent 客户端（如 `dsh-go` 等）会在请求中注入大段权限/工具指令，Amazon Quick 上游防提示词注入护栏在 `thinking_effort` 为 `off` / `low` 时更容易触发误拦。可在客户端将思考等级调至 **`medium` / `high`**，或在管理面板将 `thinking.policy` 设为 `gateway` 且 `thinking.default_effort` 设为 `medium`（热生效）。
+- **`attachment_dlp_blocked`（附件 DLP 拦截）**：请求带图片或超 63KB 历史触发附件上传时，Amazon Quick DLP 扫描返回 `WARN` 或 `BLOCK`。若报错为 `(WARN)` 可按需关闭 `features.strict_privacy_dlp`，或新开会话缩短上下文；若为 `(BLOCK)` 则需移除触发内容或关闭 `upstream.attachments` 走内联裁剪。
 </details>
 
 ---

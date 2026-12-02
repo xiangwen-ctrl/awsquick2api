@@ -15,11 +15,32 @@ type CredentialStore struct {
 	Vault *auth.Vault
 }
 
-func (p *Pool) setCredentialLocked(e *entry, acct *auth.Account, pending bool) {
+func (p *Pool) setCredentialLocked(e *entry, acct *auth.Account, pending bool, bumpIdentity bool) {
 	p.credentialSeq++
-	e.acct = acct.Clone()
+	if bumpIdentity || e.identityVersion == 0 {
+		p.identitySeq++
+		e.identityVersion = p.identitySeq
+	}
+	cp := acct.Clone()
+	cp.IdentityGen = e.identityVersion
+	e.acct = cp
 	e.credentialVersion = p.credentialSeq
 	e.credentialPending = pending
+}
+
+func sameAccountIdentity(prev, next *auth.Account) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	if prev.UID != next.UID || prev.Provider != next.Provider || prev.TenantURL != next.TenantURL ||
+		prev.ActorARN != next.ActorARN || prev.AWSAccountID != next.AWSAccountID ||
+		prev.AccountID != next.AccountID || prev.AddedAt != next.AddedAt {
+		return false
+	}
+	if (prev.IsGateway() || strings.TrimSpace(prev.RefreshToken) == "") && prev.AccessToken != next.AccessToken {
+		return false
+	}
+	return true
 }
 
 // CredentialSnapshot returns an account together with its current credential revision.
@@ -111,10 +132,12 @@ func (s CredentialStore) Rename(uid, name string) (*auth.Account, error) {
 		}
 		s.Pool.mu.Lock()
 		if e := s.Pool.byUID[uid]; e != nil {
-			e.acct = current.Clone()
+			cp := current.Clone()
+			cp.IdentityGen = e.identityVersion
+			e.acct = cp
 			e.credentialPending = false
 			s.Pool.dirtyGen++
-			renamed = current
+			renamed = cp.Clone()
 		}
 		s.Pool.mu.Unlock()
 		return nil

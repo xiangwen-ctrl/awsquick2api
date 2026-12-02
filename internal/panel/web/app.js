@@ -976,7 +976,9 @@ wire_api = "responses"`;
   }
 
   const requestErrorHints = new Map([
-    ["content_filter", "上游内容规则拦截"],
+    ["content_filter", "上游安全护栏拦截"],
+    ["attachment_dlp_blocked", "附件触发上游 DLP 策略拦截"],
+    ["dlp_inconclusive", "附件 DLP 扫描未得出结论"],
     ["context_length_exceeded", "请求超出上下文限制"],
     ["no_accounts_available", "当前无可用账号"],
     ["pool_busy", "账号池繁忙"],

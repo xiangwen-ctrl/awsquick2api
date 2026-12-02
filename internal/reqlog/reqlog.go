@@ -610,7 +610,7 @@ func (r *Recorder) metadata(e Entry) Entry {
 		e.RequestedModel = e.ModelSlot
 	}
 	switch e.ErrorCode {
-	case "", "request_failed", "client_canceled", "content_filter", "context_length_exceeded", "invalid_json_schema",
+	case "", "request_failed", "attachment_dlp_blocked", "client_canceled", "content_filter", "context_length_exceeded", "invalid_json_schema",
 		"invalid_request_error", "invalid_structured_output", "model_not_allowed", "model_not_available",
 		"no_accounts_available", "pool_busy", "rate_limit_exceeded", "thread_resume_frame_limit",
 		"unsupported_image_input", "upstream_empty_response", "upstream_error", "upstream_forbidden",

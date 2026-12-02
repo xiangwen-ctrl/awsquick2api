@@ -856,7 +856,7 @@ func TestThreadReuseAcrossProtocolsAndIsolation(t *testing.T) {
 			want:     false,
 		},
 		{
-			name:     "disabled_by_default_never_reuses",
+			name:     "explicitly_disabled_never_reuses",
 			stateful: false,
 			path:     "/v1/messages",
 			authHdr:  "x-api-key",
@@ -888,6 +888,24 @@ func TestThreadReuseAcrossProtocolsAndIsolation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("default_config_enables_session_bound_reuse", func(t *testing.T) {
+		g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) {
+			c.Upstream.Stateful = config.Default().Upstream.Stateful
+		})
+		turn1 := `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"user_default_sess_1"},"messages":[{"role":"user","content":"First question"}]}`
+		turn2 := `{"model":"claude-sonnet-4-5","max_tokens":128,"metadata":{"user_id":"user_default_sess_1"},"messages":[{"role":"user","content":"First question"},{"role":"assistant","content":"Noted."},{"role":"user","content":"Follow-up"}]}`
+		for i, body := range []string{turn1, turn2} {
+			r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+			r.Header.Set("x-api-key", "qk_test_key")
+			w := httptest.NewRecorder()
+			g.h.ServeHTTP(w, r)
+			reused := w.Header().Get("X-Quick-Thread-Reused") == "true"
+			if w.Code != http.StatusOK || reused != (i == 1) {
+				t.Fatalf("default turn %d: status=%d reused=%v body=%s", i+1, w.Code, reused, w.Body.String())
+			}
+		}
+	})
 
 	t.Run("isolated_across_different_api_keys", func(t *testing.T) {
 		g := newTestGateway(t, mock.URL, "good_token", 2, func(c *config.Config) { c.Upstream.Stateful = true })

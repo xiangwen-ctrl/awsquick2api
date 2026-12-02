@@ -156,6 +156,7 @@ func Default() *Config {
 			Timezone:                "UTC",
 			Locale:                  "en-US",
 			DefaultModel:            "smart",
+			Stateful:                true,
 			Attachments:             true,
 			MaxFrameBytes:           63000,
 			KeepSessions:            false,

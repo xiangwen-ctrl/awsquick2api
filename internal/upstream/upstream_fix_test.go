@@ -893,3 +893,170 @@ func TestClientWSDialerEnablesTLSSessionCache(t *testing.T) {
 		t.Fatal("expected WS dialers from same Client to share TLS ClientSessionCache")
 	}
 }
+
+func TestWSFastCompleteWhenUsageArrivesBeforeMessageComplete(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv, _ := newMockQuick(t, func(_ int, conn *websocket.Conn, send func(map[string]any), _ func([]byte)) {
+		// Mirror real Amazon Quick frame order: turn_usage -> text_complete -> message_complete(cont=false),
+		// followed by auxiliary events and an idle open socket (no turn_completed frame).
+		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "OK"}})
+		send(map[string]any{"type": "turn_usage", "payload": map[string]any{
+			"input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 2, "resolved_model_id": "claude-haiku-4-5",
+		}})
+		send(map[string]any{"type": "text_complete", "payload": map[string]any{"text": "OK"}})
+		send(map[string]any{"type": "message_complete", "payload": map[string]any{"continuation_expected": false}})
+		send(map[string]any{"type": "runs_updated", "payload": map[string]any{}})
+		<-release
+	})
+	client, acct := mockClient(srv, 65536)
+	start := time.Now()
+	res, err := client.Chat(context.Background(), acct, ChatRequest{
+		Model:    "amazon-fast",
+		Slot:     "fast",
+		Stream:   true,
+		Messages: []map[string]any{{"role": "user", "content": "Reply OK"}},
+	}, func(ChatEvent) {})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+	if res.Text != "OK" || res.Usage.PromptTokens != 150 || res.Usage.CompletionTokens != 2 {
+		t.Fatalf("unexpected result: text=%q usage=%+v", res.Text, res.Usage)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("completed turn waited too long (%v); should not stall for 5s after message_complete+turn_usage", elapsed)
+	}
+}
+
+func TestWSLateUsageTightensPostCompleteWait(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv, _ := newMockQuick(t, func(_ int, _ *websocket.Conn, send func(map[string]any), _ func([]byte)) {
+		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Hello"}})
+		send(map[string]any{"type": "message_complete", "payload": map[string]any{"continuation_expected": false}})
+		time.Sleep(80 * time.Millisecond)
+		send(map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 42, "output_tokens": 5}})
+		<-release
+	})
+	client, acct := mockClient(srv, 65536)
+	start := time.Now()
+	res, err := client.Chat(context.Background(), acct, ChatRequest{
+		Model:    "amazon-fast",
+		Slot:     "fast",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+	if res.Text != "Hello" || res.Usage.PromptTokens != 42 || res.Usage.CompletionTokens != 5 {
+		t.Fatalf("late turn_usage was missed: text=%q usage=%+v", res.Text, res.Usage)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("late turn_usage did not tighten post-complete wait: elapsed=%v", elapsed)
+	}
+}
+
+func TestWSContinuationExpectedWaitsForNextStep(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv, _ := newMockQuick(t, func(_ int, _ *websocket.Conn, send func(map[string]any), _ func([]byte)) {
+		// Step 1 ends with continuation_expected=true; step 2 arrives after the fast-complete window.
+		send(map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 20, "output_tokens": 3}})
+		send(map[string]any{"type": "message_complete", "payload": map[string]any{"continuation_expected": true}})
+		time.Sleep(250 * time.Millisecond)
+		send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "Final answer"}})
+		send(map[string]any{"type": "turn_usage", "payload": map[string]any{"input_tokens": 25, "output_tokens": 7}})
+		send(map[string]any{"type": "message_complete", "payload": map[string]any{"continuation_expected": false}})
+		<-release
+	})
+	client, acct := mockClient(srv, 65536)
+	start := time.Now()
+	res, err := client.Chat(context.Background(), acct, ChatRequest{
+		Model:    "amazon-fast",
+		Slot:     "fast",
+		Messages: []map[string]any{{"role": "user", "content": "search"}},
+	}, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+	if res.Text != "Final answer" || res.Usage.CompletionTokens != 10 {
+		t.Fatalf("continuation turn truncated: text=%q usage=%+v", res.Text, res.Usage)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("continuation turn waited too long after final step: %v", elapsed)
+	}
+}
+
+func TestThreadReuseSurvivesOAuthRefreshButIsolatesStaticTokenSwap(t *testing.T) {
+	srv, _ := newMockQuick(t, func(n int, _ *websocket.Conn, send func(map[string]any), _ func([]byte)) {
+		completeTurn(send, "Answer")
+	})
+	client, acct := mockClient(srv, 65536)
+	acct.RefreshToken = "refresh_tok_1"
+	acct.IdentityGen = 1
+
+	res1, err := chatOnce(client, acct, "conv-refresh", []map[string]any{{"role": "user", "content": "Q1"}}, nil)
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+
+	// Simulate routine 50-minute OAuth token refresh on the same account identity.
+	refreshed := acct.Clone()
+	refreshed.AccessToken = "tok_test_rotated"
+	refreshed.RefreshToken = "refresh_tok_2"
+	res2, err := chatOnce(client, refreshed, "conv-refresh", []map[string]any{
+		{"role": "user", "content": "Q1"},
+		{"role": "assistant", "content": "Answer"},
+		{"role": "user", "content": "Q2"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !res2.ThreadReused || res2.ThreadID != res1.ThreadID {
+		t.Fatalf("routine OAuth token refresh broke thread reuse: t1=%s t2=%s reused=%v", res1.ThreadID, res2.ThreadID, res2.ThreadReused)
+	}
+
+	// Replaced pool account (bumped IdentityGen) must not reuse previous thread.
+	replaced := refreshed.Clone()
+	replaced.IdentityGen = 2
+	res3, err := chatOnce(client, replaced, "conv-refresh", []map[string]any{
+		{"role": "user", "content": "Q1"},
+		{"role": "assistant", "content": "Answer"},
+		{"role": "user", "content": "Q2"},
+		{"role": "assistant", "content": "Answer"},
+		{"role": "user", "content": "Q3"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if res3.ThreadReused || res3.ThreadID == res1.ThreadID {
+		t.Fatalf("replaced account (bumped IdentityGen) must not reuse old thread: t1=%s t3=%s reused=%v", res1.ThreadID, res3.ThreadID, res3.ThreadReused)
+	}
+
+	// Direct non-pool static-token account (no refresh token) must still isolate when token swaps.
+	staticAcct := acct.Clone()
+	staticAcct.UID = "soc_static_1"
+	staticAcct.IdentityGen = 0
+	staticAcct.RefreshToken = ""
+	staticAcct.AccessToken = "static_tok_a"
+	rA, err := chatOnce(client, staticAcct, "conv-static", []map[string]any{{"role": "user", "content": "S1"}}, nil)
+	if err != nil {
+		t.Fatalf("static turn 1: %v", err)
+	}
+	swapped := staticAcct.Clone()
+	swapped.AccessToken = "static_tok_b"
+	rB, err := chatOnce(client, swapped, "conv-static", []map[string]any{
+		{"role": "user", "content": "S1"},
+		{"role": "assistant", "content": "Answer"},
+		{"role": "user", "content": "S2"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("static turn 2: %v", err)
+	}
+	if rB.ThreadReused || rB.ThreadID == rA.ThreadID {
+		t.Fatalf("swapped static token must not reuse previous thread: t1=%s t2=%s reused=%v", rA.ThreadID, rB.ThreadID, rB.ThreadReused)
+	}
+}

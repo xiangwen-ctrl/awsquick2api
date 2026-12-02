@@ -22,9 +22,14 @@ import (
 	"awsquick2api/internal/config"
 )
 
-const (
-	afterCompleteWait = 5 * time.Second
-	stopSettleWait    = 2500 * time.Millisecond
+var (
+	// afterCompleteWait caps waiting when message_complete arrives without turn_usage.
+	afterCompleteWait = 1500 * time.Millisecond
+	// afterCompleteWithUsageWait is the brief settle window once both message_complete
+	// (continuation_expected=false) and turn_usage have arrived, since Amazon Quick
+	// keeps the WebSocket open without sending a turn_completed event.
+	afterCompleteWithUsageWait = 120 * time.Millisecond
+	stopSettleWait             = 2500 * time.Millisecond
 )
 
 var (
@@ -578,6 +583,7 @@ func (c *Client) executeWSTurn(
 		idleDur     = time.Duration(cfg.IdleTimeoutSeconds) * time.Second
 		completeAt  time.Time
 		hasComplete bool
+		hasUsage    bool
 	)
 	// Preserve metering on errors without returning unvalidated model content.
 	defer func() {
@@ -722,6 +728,13 @@ func (c *Client) executeWSTurn(
 			if observeUsage != nil {
 				observeUsage(usage)
 			}
+			hasUsage = true
+			if hasComplete {
+				tight := time.Now().Add(afterCompleteWithUsageWait)
+				if tight.Before(completeAt) {
+					completeAt = tight
+				}
+			}
 			return false, nil
 
 		case "tool_start":
@@ -746,9 +759,14 @@ func (c *Client) executeWSTurn(
 				live = false
 				writeMu.Unlock()
 				hasComplete = true
-				completeAt = time.Now().Add(afterCompleteWait)
+				wait := afterCompleteWait
+				if hasUsage {
+					wait = afterCompleteWithUsageWait
+				}
+				completeAt = time.Now().Add(wait)
 			} else {
 				hasComplete = false
+				hasUsage = false
 			}
 			return false, nil
 

@@ -330,9 +330,9 @@
             </div>
           </div>
           <div class="quick-cfg-checks">
-            <label class="check-inline" for="qcfg-thread-reuse" title="默认关闭以防多人共享同一主密钥时跨会话复用；仅单人自用或按用户分发独立子密钥时建议开启">
+            <label class="check-inline" for="qcfg-thread-reuse" title="默认开启；仅在携带显式会话 ID 且历史前缀完全一致时按 API 密钥隔离复用。多人共用同一主密钥且客户端固定相同 user_id 时可关闭">
               <input id="qcfg-thread-reuse" type="checkbox" />
-              <span>单客户端线程复用（upstream.single_client_thread_reuse，按密钥与会话 ID 复用上下文以提升缓存命中）</span>
+              <span>按会话复用上游线程（upstream.single_client_thread_reuse，按密钥与会话 ID 复用上下文以提升缓存命中）</span>
             </label>
             <label class="check-inline" for="qcfg-web-search">
               <input id="qcfg-web-search" type="checkbox" />

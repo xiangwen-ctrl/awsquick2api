@@ -598,7 +598,10 @@ var (
 )
 
 // dlpInconclusiveCode marks an UploadAttachment failure where DLP never reached a verdict.
-const dlpInconclusiveCode = "dlp_inconclusive"
+const (
+	dlpInconclusiveCode = "dlp_inconclusive"
+	dlpBlockedCode      = "attachment_dlp_blocked"
+)
 
 // UploadAttachment uploads bytes to Amazon Quick, polls DLP status until completed, and delivers
 // the attachment to threadID via qbs-event files/upload/<threadId>.
@@ -690,11 +693,12 @@ func (c *Client) UploadAttachment(ctx context.Context, acct *auth.Account, threa
 					lastStatus = status
 					if status == "COMPLETED" || status == "SKIPPED" || status == "NOT_APPLICABLE" {
 						if action != "" && action != "ALLOW" && (strictDLP || action != "WARN") {
-							return Attachment{}, &UpstreamError{
+							return Attachment{}, (&UpstreamError{
 								Kind:       ErrKindBlocked,
 								StatusCode: 400,
+								Code:       dlpBlockedCode,
 								Message:    fmt.Sprintf("Amazon Quick DLP 策略拦截了该附件 (%s)", action),
-							}
+							}).Normalize()
 						}
 						concluded = true
 						break

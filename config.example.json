@@ -27,7 +27,7 @@
     "timezone": "UTC",
     "locale": "en-US",
     "default_model": "smart",
-    "single_client_thread_reuse": false,
+    "single_client_thread_reuse": true,
     "attachments": true,
     "max_frame_bytes": 63000,
     "keep_sessions": false,

@@ -132,6 +132,7 @@ func (q QuotaInfo) IsExhausted() bool {
 type entry struct {
 	acct              *auth.Account
 	credentialVersion uint64
+	identityVersion   uint64
 	credentialPending bool
 
 	disabled       bool
@@ -218,6 +219,7 @@ type Pool struct {
 	refreshLocks    map[string]*refLock
 	credentialLocks map[string]*refLock
 	credentialSeq   uint64
+	identitySeq     uint64
 
 	flushMu    sync.Mutex
 	dirtyGen   uint64
@@ -294,7 +296,7 @@ func (p *Pool) SyncAccounts(accts []*auth.Account) {
 			e = &entry{}
 			p.byUID[a.UID] = e
 		}
-		p.setCredentialLocked(e, a, false)
+		p.setCredentialLocked(e, a, false, !sameAccountIdentity(e.acct, a))
 	}
 	for uid := range p.byUID {
 		if !present[uid] {
@@ -325,7 +327,7 @@ func (p *Pool) AddOrUpdate(a *auth.Account) {
 		if !auth.IsDeviceID(next.DeviceID) && auth.IsDeviceID(prevDevice) {
 			next.DeviceID = prevDevice
 		}
-		p.setCredentialLocked(e, next, false)
+		p.setCredentialLocked(e, next, false, true)
 		e.disabled = false
 		e.disabledReason = ""
 		e.cooldownUntil = time.Time{}
@@ -334,7 +336,7 @@ func (p *Pool) AddOrUpdate(a *auth.Account) {
 		e.softHits = 0
 	} else {
 		e := &entry{}
-		p.setCredentialLocked(e, a, false)
+		p.setCredentialLocked(e, a, false, true)
 		p.byUID[a.UID] = e
 	}
 	p.rebuildOrderLocked()
@@ -395,7 +397,7 @@ func (p *Pool) updateRefreshedAccount(updated *auth.Account, revision uint64) (*
 	if e.acct != nil && !auth.IsDeviceID(cp.DeviceID) && auth.IsDeviceID(e.acct.DeviceID) {
 		cp.DeviceID = e.acct.DeviceID
 	}
-	p.setCredentialLocked(e, cp, true)
+	p.setCredentialLocked(e, cp, true, false)
 	if e.disabled && strings.Contains(strings.ToLower(e.disabledReason), "token") {
 		e.disabled = false
 		e.disabledReason = ""

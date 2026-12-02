@@ -118,8 +118,18 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 	reuse := cfg.Stateful && c.Threads != nil && len(pt.keys) > 0
 	var acctKey, threadSession string
 	if reuse {
-		// A replaced upstream credential starts with its own history.
-		accountBinding, _ := json.Marshal([]string{acct.TenantURL, acct.Provider, acct.UID, acct.AccessToken})
+		// Bind threads to the upstream account identity rather than the rotating
+		// OAuth access token (refreshed every ~50 minutes). Replaced or re-added
+		// pool accounts receive a fresh IdentityGen; direct/gateway callers without
+		// a pool-managed refreshable credential still isolate on static token swaps.
+		tokenBinding := ""
+		if acct.IdentityGen == 0 && (acct.IsGateway() || strings.TrimSpace(acct.RefreshToken) == "") {
+			tokenBinding = acct.AccessToken
+		}
+		accountBinding, _ := json.Marshal([]any{
+			acct.TenantURL, acct.Provider, acct.UID, acct.ActorARN,
+			acct.AWSAccountID, acct.AccountID, acct.AddedAt, acct.IdentityGen, tokenBinding,
+		})
 		acctKey = Digest(string(accountBinding))
 		policyBinding, _ := json.Marshal([]any{req.Slot, req.ThinkingEffort, pt.webSearch, req.MaxOutputTokens, pt.fullCustom, pt.respFmt, req.AssertFormats, cfg.KeepSessions})
 		threadSession = req.ThreadSession + ":" + Digest(string(policyBinding))

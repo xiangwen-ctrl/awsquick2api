@@ -572,3 +572,60 @@ func TestAttachmentAndAdvancedAccountChecksIgnoreDisabled(t *testing.T) {
 		t.Fatalf("expected ErrNoAttachmentAccounts, got %v", err)
 	}
 }
+
+func TestIdentityGenStableAcrossRefreshAndBumpsOnReplace(t *testing.T) {
+	p := New(Config{MaxInFlight: 2})
+	base := &auth.Account{
+		UID:          "soc_alice_1234",
+		Provider:     auth.ProviderSocial,
+		TenantURL:    "https://cell001.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+		ActorARN:     "arn:aws:quick:us-east-1:111122223333:user/alice",
+		AccessToken:  "acc_1",
+		RefreshToken: "ref_1",
+		DeviceID:     auth.NewUUID(),
+		AddedAt:      1700000000000,
+	}
+	p.AddOrUpdate(base)
+	snap1, rev1 := p.CredentialSnapshot(base.UID)
+	if snap1 == nil || snap1.IdentityGen == 0 {
+		t.Fatalf("expected positive IdentityGen after AddOrUpdate, got %+v", snap1)
+	}
+
+	// Routine OAuth refresh rotates tokens and credentialVersion, but must preserve IdentityGen.
+	rotated := snap1.Clone()
+	rotated.AccessToken = "acc_2"
+	rotated.RefreshToken = "ref_2"
+	refreshed, rev2 := p.updateRefreshedAccount(rotated, rev1)
+	if refreshed == nil || rev2 == rev1 {
+		t.Fatalf("expected refresh to advance credentialVersion (rev1=%d rev2=%d)", rev1, rev2)
+	}
+	if refreshed.IdentityGen != snap1.IdentityGen {
+		t.Fatalf("routine refresh changed IdentityGen: before=%d after=%d", snap1.IdentityGen, refreshed.IdentityGen)
+	}
+
+	// SyncAccounts with the same identity preserves IdentityGen.
+	p.SyncAccounts([]*auth.Account{refreshed})
+	if afterSync := p.AuthByUID(base.UID); afterSync == nil || afterSync.IdentityGen != snap1.IdentityGen {
+		t.Fatalf("SyncAccounts with same identity changed IdentityGen: want=%d got=%+v", snap1.IdentityGen, afterSync)
+	}
+
+	// Explicit overwrite via AddOrUpdate must bump IdentityGen.
+	p.AddOrUpdate(refreshed)
+	snapOverwrite, revOverwrite := p.CredentialSnapshot(base.UID)
+	if snapOverwrite == nil || snapOverwrite.IdentityGen <= snap1.IdentityGen {
+		t.Fatalf("AddOrUpdate overwrite must bump IdentityGen: before=%d after=%+v", snap1.IdentityGen, snapOverwrite)
+	}
+
+	// Stale refresh carrying pre-overwrite revision must be ignored and must not alter IdentityGen.
+	if stale, _ := p.updateRefreshedAccount(rotated, rev2); stale != nil {
+		t.Fatalf("stale refresh after overwrite should have been rejected: %+v", stale)
+	}
+
+	// Remove + re-add same UID must bump IdentityGen again.
+	p.Remove(base.UID)
+	p.AddOrUpdate(base)
+	snapReadded, revReadded := p.CredentialSnapshot(base.UID)
+	if snapReadded == nil || snapReadded.IdentityGen <= snapOverwrite.IdentityGen || revReadded <= revOverwrite {
+		t.Fatalf("Remove+AddOrUpdate must bump IdentityGen: overwrite=%d readded=%+v", snapOverwrite.IdentityGen, snapReadded)
+	}
+}
