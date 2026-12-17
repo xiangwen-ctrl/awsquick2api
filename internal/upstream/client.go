@@ -182,8 +182,8 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 		var (
 			bridge      *BridgeStream
 			streamedTxt strings.Builder
-			textGuard   *privacyStreamRedactor
-			rsnGuard    *privacyStreamRedactor
+			guard       *chatStreamGuard
+			emitWrapped func(ChatEvent)
 		)
 		// When response_format is json_object/json_schema, text must be cleaned and validated
 		// before emission, so even with tools enabled we buffer text instead of streaming raw deltas.
@@ -191,10 +191,12 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 		// emittedAny false so pre-response retries (e.g. stale-thread fallback) still work.
 		liveOutput := req.Stream && onEvent != nil && !req.DelayOutput()
 		streamBridge := pt.bridge && liveOutput && pt.respFmt.Type == "text"
-		needRsnStream := liveOutput
-		needTextStream := streamBridge || (liveOutput && !pt.bridge && pt.respFmt.Type == "text")
+		needTextStream := liveOutput && pt.respFmt.Type == "text"
 		initStreamGuards := func() {
 			streamedTxt.Reset()
+			if !liveOutput {
+				return
+			}
 			if streamBridge {
 				bridge = NewBridgeStream(pt.bridgeAllowed, func(t string) {
 					streamedTxt.WriteString(t)
@@ -203,44 +205,20 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 			} else {
 				bridge = nil
 			}
-			if needRsnStream {
-				rsnGuard = newPrivacyPolicyStreamRedactor(piiPolicy, func(t string) {
-					onEvent(ChatEvent{Type: "reasoning", Text: t})
-				})
-			} else {
-				rsnGuard = nil
-			}
-			if needTextStream {
-				textGuard = newPrivacyPolicyStreamRedactor(piiPolicy, func(t string) {
-					if streamBridge {
-						bridge.Push(t)
-						return
-					}
-					onEvent(ChatEvent{Type: "text", Text: t})
-				})
-			} else {
-				textGuard = nil
+			guard = newChatStreamGuard(piiPolicy, func(ev ChatEvent) {
+				if ev.Type == "text" && streamBridge {
+					bridge.Push(ev.Text)
+					return
+				}
+				onEvent(ev)
+			})
+			emitWrapped = func(ev ChatEvent) {
+				if ev.Type == "reasoning" || (ev.Type == "text" && needTextStream) {
+					guard.Push(ev)
+				}
 			}
 		}
 		initStreamGuards()
-
-		var emitWrapped func(ChatEvent)
-		if needRsnStream || needTextStream {
-			emitWrapped = func(ev ChatEvent) {
-				if ev.Text == "" {
-					return
-				}
-				if ev.Type == "reasoning" {
-					if rsnGuard != nil {
-						rsnGuard.Push(ev.Text)
-					}
-					return
-				}
-				if ev.Type == "text" && textGuard != nil {
-					textGuard.Push(ev.Text)
-				}
-			}
-		}
 
 		res, werr := c.executeWSTurn(ctx, acct, sess, cfg, composed.Input, emitWrapped, req.ObserveUsage)
 		if werr != nil && !retriedBudget {
@@ -268,8 +246,9 @@ func (c *Client) Chat(ctx context.Context, acct *auth.Account, req ChatRequest, 
 			return res, werr
 		}
 
-		rsnGuard.Finish()
-		textGuard.Finish()
+		if guard != nil {
+			guard.Finish(res)
+		}
 
 		rawText, rawReasoning := res.Text, res.Reasoning
 		res.Text = piiPolicy.Scrub(res.Text)

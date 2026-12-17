@@ -37,6 +37,58 @@ func ssePayloads(t *testing.T, body string) []map[string]any {
 	return events
 }
 
+func TestStreamingReasoningPrecedesAnswer(t *testing.T) {
+	thought := strings.Repeat("A sample sentence in English. ", 5)
+	answer := "这是一段足够长的示例，检查完整中文回答。中文译文的措辞可能略有不同。"
+	const messages = `"messages":[{"role":"user","content":"hi"}]`
+	for _, tc := range []struct{ path, input string }{
+		{"/v1/messages", messages + `,"max_tokens":512,"tools":[{"name":"lookup","input_schema":{"type":"object"}}]`},
+		{"/v1/chat/completions", messages},
+		{"/v1/responses", `"input":"hi"`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
+				send(map[string]any{"type": "thinking_delta", "payload": map[string]any{"delta": thought}})
+				send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": answer}})
+				completeTurn(send)
+			})
+			g := newTestGateway(t, mock.URL, "good_token", 2, nil)
+			w := postJSON(g.h, tc.path, `{"model":"amazon-smart","stream":true,`+tc.input+`}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			var reasoning, text strings.Builder
+			for _, event := range ssePayloads(t, w.Body.String()) {
+				var r, s string
+				switch event["type"] {
+				case "content_block_delta":
+					d := event["delta"].(map[string]any)
+					r, _ = d["thinking"].(string)
+					s, _ = d["text"].(string)
+				case "response.reasoning_summary_text.delta":
+					r = event["delta"].(string)
+				case "response.output_text.delta":
+					s = event["delta"].(string)
+				case nil:
+					if choices, ok := event["choices"].([]any); ok && len(choices) != 0 {
+						d := choices[0].(map[string]any)["delta"].(map[string]any)
+						r, _ = d["reasoning_content"].(string)
+						s, _ = d["content"].(string)
+					}
+				}
+				if r != "" && text.Len() > 0 {
+					t.Fatalf("late reasoning after answer prefix %q", text.String())
+				}
+				reasoning.WriteString(r)
+				text.WriteString(s)
+			}
+			if reasoning.String() != thought || text.String() != answer {
+				t.Fatalf("unexpected content: reasoning=%q text=%q", reasoning.String(), text.String())
+			}
+		})
+	}
+}
+
 func TestResponsesCompletedMatchesInterleavedItems(t *testing.T) {
 	mock, _ := newMockQuick(t, "", func(send func(map[string]any), _ string) {
 		for _, delta := range []struct{ kind, text string }{

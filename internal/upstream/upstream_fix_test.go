@@ -723,6 +723,91 @@ func TestDelayOutputCoversStructuredFormatsOnly(t *testing.T) {
 	}
 }
 
+func TestStreamGuardDrainsThinkingBeforeLiveText(t *testing.T) {
+	var thought, answer strings.Builder
+	g := newChatStreamGuard(dlpTestPolicy(t, "hi"), func(ev ChatEvent) {
+		switch ev.Type {
+		case "reasoning":
+			if answer.Len() > 0 {
+				t.Fatal("late thinking delta")
+			}
+			thought.WriteString(ev.Text)
+		case "text":
+			answer.WriteString(ev.Text)
+		}
+	})
+	const reasoning = "Checking the answer."
+	const text = "这是一段足够长的正文，应该在结束前收到部分回答。"
+	g.Push(ChatEvent{Type: "reasoning", Text: reasoning})
+	g.Push(ChatEvent{Type: "text", Text: text})
+	if thought.String() != reasoning || answer.Len() == 0 {
+		t.Fatalf("expected full thinking and incremental text before completion, got %q and %q", thought.String(), answer.String())
+	}
+	g.Finish(ChatResult{Reasoning: reasoning, Text: text})
+	if answer.String() != text {
+		t.Fatalf("wrong final text: %q", answer.String())
+	}
+}
+
+func TestStreamGuardInterruptedText(t *testing.T) {
+	var text, thoughts strings.Builder
+	g := newChatStreamGuard(dlpTestPolicy(t, "hi"), func(ev ChatEvent) {
+		if ev.Type == "text" {
+			text.WriteString(ev.Text)
+		} else {
+			thoughts.WriteString(ev.Text)
+		}
+	})
+	prefix := strings.Repeat("已有的正文内容。", 20)
+	g.Push(ChatEvent{Type: "text", Text: prefix + "张"})
+	g.Push(ChatEvent{Type: "reasoning", Text: "One"})
+	g.Push(ChatEvent{Type: "reasoning", Text: " more."})
+	g.Push(ChatEvent{Type: "text", Text: "三。"})
+	g.Finish(ChatResult{Text: prefix + "张三。", Reasoning: "One more."})
+	if text.String() != prefix+redactedMarker+"。" || thoughts.String() != "One more." {
+		t.Fatalf("unexpected resumed text %q or thinking %q", text.String(), thoughts.String())
+	}
+}
+
+func TestStreamingInterleavedPrivacy(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, want string }{
+		{"ordinary", "First.", "Second.", "First.Second."},
+		{"unfinished_word", "first", "second", "firstsecond"},
+		{"split_email", "private@", "sensitive.org", redactedMarker},
+		{"split_account", "soc_fix", "_test", redactedMarker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newMockQuick(t, func(_ int, _ *websocket.Conn, send func(map[string]any), _ func([]byte)) {
+				for _, part := range []string{tc.first, tc.second} {
+					send(map[string]any{"type": "thinking_delta", "payload": map[string]any{"delta": part}})
+					send(map[string]any{"type": "text_delta", "payload": map[string]any{"delta": "回答。"}})
+				}
+				completeTurn(send, "")
+			})
+			client, acct := mockClient(srv, 65536)
+			acct.AccountID = "soc_fix_test"
+			var thoughts, answer, order strings.Builder
+			res, err := chatOnce(client, acct, "order", []map[string]any{{"role": "user", "content": "hi"}}, func(ev ChatEvent) {
+				if ev.Type == "reasoning" {
+					thoughts.WriteString(ev.Text)
+				} else {
+					answer.WriteString(ev.Text)
+				}
+				order.WriteString(ev.Text)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if thoughts.String() != tc.want || thoughts.String() != res.Reasoning || answer.String() != "回答。回答。" {
+				t.Fatalf("unexpected streamed content: %q, %q", thoughts.String(), answer.String())
+			}
+			if tc.want != redactedMarker && order.String() != tc.first+"回答。"+tc.second+"回答。" {
+				t.Fatalf("block order changed: %q", order.String())
+			}
+		})
+	}
+}
+
 func TestDelayedStreamingReasoningWithEmptyTextDoesNotEmit(t *testing.T) {
 	srv, _ := newMockQuick(t, func(_ int, _ *websocket.Conn, send func(map[string]any), _ func([]byte)) {
 		send(map[string]any{"type": "thinking_delta", "payload": map[string]any{"delta": "internal thought"}})

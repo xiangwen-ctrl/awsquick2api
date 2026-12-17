@@ -1313,6 +1313,22 @@ func trailingSpacedHexStart(runes []rune, minIdx int) int {
 	return len(runes)
 }
 
+// canEndBlock checks whether a change of event type could bisect a protected
+// span. Ignore the normal latency window, but keep the prefix and token checks.
+func (r privacyStreamRedactor) canEndBlock() bool {
+	if r.buf == "" {
+		return true
+	}
+	r.baseTailRunes = 0
+	tail := []rune(r.buf)
+	// Treat sentence punctuation as a delimiter unless it might be part of
+	// an email or a known literal. The probe never changes the actual text.
+	if strings.ContainsRune(".?!", tail[len(tail)-1]) && !strings.Contains(r.buf, "@") && r.trailingLiteralPrefixStart(tail, 0) == len(tail) {
+		tail = append(tail, ' ')
+	}
+	return r.computeSafeFlushCount(tail) == len(tail)
+}
+
 func (r *privacyStreamRedactor) Finish() {
 	if r == nil || r.buf == "" {
 		return
