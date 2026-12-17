@@ -4,7 +4,7 @@
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=xiangwen-ctrl_awsquick2api&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=xiangwen-ctrl_awsquick2api)
 [![Release](https://img.shields.io/github/v/release/xiangwen-ctrl/awsquick2api)](https://github.com/xiangwen-ctrl/awsquick2api/releases)
 [![Docker](https://img.shields.io/badge/Docker-GHCR-2496ED?logo=docker&logoColor=white)](https://github.com/xiangwen-ctrl/awsquick2api/pkgs/container/awsquick2api)
-[![Go](https://img.shields.io/badge/Go-1.26.11%2B-00ADD8?logo=go&logoColor=white)](./go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26.12%2B-00ADD8?logo=go&logoColor=white)](./go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **AWSQuick2API** 是一个纯 Go 编写的轻量自托管网关，可将 Amazon Quick 账号封装为标准的 **OpenAI**、**Anthropic（Claude Code）** 与 **OpenAI / Codex Responses** 兼容 API，并内置单页 Web 运维面板。单二进制零外部依赖，开箱即用。
@@ -335,7 +335,7 @@ Anthropic Messages 支持 `output_config.format` 的 `json_schema` 类型。网�
 
 ## 从源码构建
 
-需要 **Go 1.26.11+**：
+需要 **Go 1.26.12+**：
 
 ```bash
 # Linux / macOS
